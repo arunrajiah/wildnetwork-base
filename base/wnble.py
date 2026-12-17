@@ -14,6 +14,7 @@ auth_fail_window_seconds, idle_seconds, frame_gap_ms.
 
 import argparse
 import configparser
+import json
 import os
 import sys
 import threading
@@ -148,12 +149,22 @@ class RxChrc(Characteristic):
         super().__init__(bus, service, 0, bleproto.RX_UUID, ["write", "write-without-response"])
         self.proto, self.tx = proto, tx
         self.lock = threading.Lock()
+        self.partial: dict[str, bytes] = {}
 
     @dbus.service.method(GATT_CHRC, in_signature="aya{sv}")
     def WriteValue(self, value, options):
         device = str(options.get("device", "unknown"))
         mtu = int(options.get("mtu", 23))
-        data = bytes(value)
+        offset = int(options.get("offset", 0))
+        # A request longer than one packet (a phone still at the smallest MTU) arrives as a long write in pieces.
+        part = bytes(value)
+        data = part if offset == 0 else self.partial.get(device, b"")[:offset] + part
+        self.partial[device] = data[:bleproto.MAX_REQUEST]
+        try:
+            json.loads(data)
+        except ValueError:
+            return   # not complete yet
+        self.partial.pop(device, None)
 
         def work():
             with self.lock:
