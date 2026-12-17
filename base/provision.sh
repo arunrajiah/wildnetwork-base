@@ -24,9 +24,11 @@ if [ "$MODE" != --update ]; then
 # --- packages ------------------------------------------------------------------------------------------------
 # dnsmasq-base: NetworkManager needs it for the hotspot's DHCP (shared mode). alsa-utils: microphone detection.
 # avahi-daemon: <host>.local and the _wlnw-base._tcp service that apps look for.
-PKGS=(network-manager modemmanager dnsmasq-base sqlite3 python3 curl ca-certificates alsa-utils avahi-daemon)
+# bluez, python3-dbus, python3-gi: Bluetooth pickup (wnble.py).
+PKGS=(network-manager modemmanager dnsmasq-base sqlite3 python3 curl ca-certificates alsa-utils avahi-daemon bluez python3-dbus python3-gi)
 # The image carries BirdNET-Go as a container, so it needs Docker; BirdNET-Go's own installer adds it on a live install.
-[ "$MODE" = --image ] && PKGS+=(docker.io)
+# pi-bluetooth brings up the Pi's onboard Bluetooth radio (Raspberry Pi OS has it already on a live install).
+[ "$MODE" = --image ] && PKGS+=(docker.io pi-bluetooth)
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq "${PKGS[@]}" >/dev/null
@@ -56,7 +58,7 @@ fi
 
 # --- wnbase --------------------------------------------------------------------------------------------------
 install -d -m 755 /opt/wnbase
-for f in wnbase.py wnupdate.py mic.py bngauth.py wnnet.py tzgrid.py tzgrid.dat hotspot.sh firstboot.sh ssh-key.sh birdnet-go-unit.sh birdnet-go-check.sh setup-file.sh; do
+for f in wnbase.py wnble.py bleproto.py wnupdate.py mic.py bngauth.py wnnet.py tzgrid.py tzgrid.dat hotspot.sh firstboot.sh ssh-key.sh birdnet-go-unit.sh birdnet-go-check.sh setup-file.sh; do
   install -m 755 "$SRC/base/$f" "/opt/wnbase/$f"
 done
 
@@ -123,6 +125,17 @@ force = no
 boot_wait_seconds = 90
 retry_seconds = 300
 fallback_seconds = 180
+
+[ble]
+# Bluetooth pickup: a phone next to the Base collects detections and reads its status without joining its Wi-Fi.
+enabled = yes
+# How often the Base says it is there, in milliseconds (higher = less power, phones take longer to find it)
+adv_interval_ms = 1000
+# Detections per batch, wrong setup codes allowed per window (all phones together), idle session timeout
+max_batch = 200
+auth_fail_limit = 10
+auth_fail_window_seconds = 600
+idle_seconds = 120
 INI
   say "Wrote /etc/wnbase/wnbase.ini"
 fi
@@ -136,6 +149,18 @@ if [ "$MODE" = --live ]; then
   journalctl --flush >/dev/null 2>&1 || true
 fi
 fi
+
+# --- Bluetooth pickup packages (every mode, so Bases that update themselves get it too) --------------------------
+# wn-ble.service only starts once these are there; an update must never fail because of them.
+if ! dpkg -s bluez python3-dbus python3-gi >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  if [ "$MODE" = --update ]; then
+    timeout 600 apt-get -o DPkg::Lock::Timeout=120 update -qq >/dev/null 2>&1 || true
+    timeout 600 apt-get -o DPkg::Lock::Timeout=120 install -y -qq --no-install-recommends bluez python3-dbus python3-gi \
+      >/dev/null 2>&1 || warn "Could not install the Bluetooth packages now; the next update tries again."
+  fi
+fi
+systemctl enable bluetooth.service >/dev/null 2>&1 || true
 
 # --- operating system security updates (every mode, so Bases that update themselves get it too) ---------------
 # Debian security updates only (apt/52wnbase-unattended-upgrades); a restart only when an update needs one, at 05:30.
@@ -165,13 +190,13 @@ for u in wn-hotspot.timer wn-hotspot.service; do
   [ "$MODE" = --live ] && systemctl stop "$u" >/dev/null 2>&1 || true
   rm -f "/etc/systemd/system/$u"
 done
-for u in wnbase.service wn-net.service wnbase-update.service wnbase-update.timer wnbase-update-boot.timer; do
+for u in wnbase.service wn-net.service wn-ble.service wnbase-update.service wnbase-update.timer wnbase-update-boot.timer; do
   install -m 644 "$SRC/systemd/$u" /etc/systemd/system/
 done
 sed "s/__USER__/$RUN_USER/" "$SRC/systemd/wdx-agent.service" > /etc/systemd/system/wdx-agent.service
 chmod 644 /etc/systemd/system/wdx-agent.service
 # Automatic updates: once a night at a random time and 10 minutes after boot (wnupdate.py; off in Setup).
-UNITS=(wnbase.service wn-net.service wdx-agent.service wnbase-update.timer wnbase-update-boot.timer)
+UNITS=(wnbase.service wn-net.service wdx-agent.service wn-ble.service wnbase-update.timer wnbase-update-boot.timer)
 if [ "$MODE" = --image ]; then
   for u in wn-firstboot.service wn-ssh-key.service; do
     sed "s/__USER__/$RUN_USER/" "$SRC/systemd/$u" > "/etc/systemd/system/$u"
@@ -197,6 +222,7 @@ if [ "$MODE" = --live ]; then
   # connected and leaves it alone.
   systemctl restart wn-net.service
   systemctl restart wnbase.service
+  systemctl restart wn-ble.service || true
   systemctl restart wdx-agent.service || true
   systemctl start wnbase-update.timer wnbase-update-boot.timer >/dev/null 2>&1 || true
 fi
