@@ -1346,8 +1346,13 @@ class App:
             raise ApiError(503, str(e))
         except sqlite3.Error as e:
             raise ApiError(503, f"database: {e}")
+        # Same filter as the uploader: detections at or before start_after were already shared from a phone (BirdEcho)
+        # and are skipped, but still move the cursor. Older wdx-agent versions have no start_after.
+        after_start = getattr(self.agent, "after_start", None)
         events, cursor = [], None
         for c, e in batch:
+            if e is not None and after_start is not None and not after_start(s, e):
+                e = None
             if e is not None:
                 if len(events) >= limit:
                     break

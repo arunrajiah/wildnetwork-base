@@ -203,6 +203,24 @@ class Server(unittest.TestCase):
         st, res, _ = self.req("GET", "/api/detections?limit=1")
         self.assertEqual((len(res["events"]), res["cursor"]), (1, {"d": 3}))  # skipped rows 2 and 3 ride along
 
+    def test_pickup_skips_detections_at_or_before_start_after(self):
+        # Row 1 was shared from the phone already; rows 2 and 3 are skipped anyway; only row 4 is new.
+        cut = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(time.time()) - 1500))
+        Path(self.ini).write_text(Path(self.ini).read_text() + f"start_after = {cut}\n")
+        st, res, _ = self.req("GET", "/api/detections?limit=50")
+        self.assertEqual((res["cursor"], [e["eventId"] for e in res["events"]]), ({"d": 4}, ["birdnet-go:station1:d4"]))
+        st, res, _ = self.req("GET", "/api/detections?limit=1")
+        self.assertEqual(len(res["events"]), 1)
+
+    def test_pickup_with_everything_before_start_after_still_moves_the_cursor(self):
+        Path(self.ini).write_text(Path(self.ini).read_text() + "start_after = 2999-01-01T00:00:00Z\n")
+        st, res, _ = self.req("GET", "/api/detections")
+        self.assertEqual((res["cursor"], res["events"]), ({"d": 4}, []))
+        st, ack, _ = self.req("POST", "/api/ack", {"cursor": res["cursor"]}, code=self.app.setup_code)
+        self.assertEqual((st, ack["advanced"]), (200, True))
+        st, res, _ = self.req("GET", "/api/detections")
+        self.assertEqual(res["cursor"], None)
+
     def test_status(self):
         st, res, _ = self.req("GET", "/api/status")
         self.assertEqual(st, 200)
