@@ -1,0 +1,21 @@
+[Unit]
+Description=Wildlife Network Base Bluetooth pickup (collect detections and status without joining its Wi-Fi)
+After=bluetooth.service wnbase.service
+Wants=bluetooth.service
+
+[Service]
+# Only where BlueZ and its Python bindings are installed (new images, or a Base whose update could install them).
+ExecCondition=/usr/bin/test -f /opt/wnbase/wnble.py
+ExecCondition=/usr/bin/python3 -c "import dbus, gi"
+ExecStart=/usr/bin/python3 /opt/wnbase/wnble.py --config /etc/wnbase/wnbase.ini
+Restart=on-failure
+RestartSec=30
+# Root: reads the setup code file (root only) to sign in to the Base's own local API.
+User=root
+NoNewPrivileges=yes
+PrivateTmp=yes
+SyslogIdentifier=wn-ble
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

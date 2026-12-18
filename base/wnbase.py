@@ -101,6 +101,7 @@ class Config:
         b = cp["base"] if cp.has_section("base") else {}
         self.path = path
         h = cp["hotspot"] if cp.has_section("hotspot") else {}
+        bl = cp["ble"] if cp.has_section("ble") else {}
 
         def g(sec, key, default):
             return (sec.get(key) or "").strip() or default
@@ -132,6 +133,8 @@ class Config:
         self.hotspot_ifname = g(h, "ifname", "wlan0")
         self.hotspot_ssid_prefix = g(h, "ssid_prefix", "Wildlife Network-")
         self.hotspot_force = g(h, "force", "no").lower() in ("1", "yes", "true", "on")
+        # [ble] enabled: Bluetooth pickup (wnble.py, wn-ble.service); only reported here
+        self.ble_enabled = g(bl, "enabled", "yes").lower() not in ("0", "no", "false", "off")
         for k, v in overrides.items():
             setattr(self, k, v)
 
@@ -726,6 +729,8 @@ class App:
             **self.timezone_info(),
             "update": self.update_info(),
             "alerts": self.alerts_info(),
+            # Bluetooth pickup: the advertised name, so an app can find this Base by Bluetooth (wnble.py)
+            "ble": {"enabled": self.cfg.ble_enabled, "name": f"WLNW-{self.hw[-4:].upper()}"},
         }
 
     # --- pausing Wildlife Network's alert emails about this Base ------------------------------------------
