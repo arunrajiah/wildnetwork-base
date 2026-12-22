@@ -14,6 +14,7 @@ auth_fail_window_seconds, idle_seconds, frame_gap_ms.
 
 import argparse
 import configparser
+import glob
 import json
 import os
 import sys
@@ -98,7 +99,9 @@ class Characteristic(dbus.service.Object):
         super().__init__(bus, self.path)
 
     def props(self):
-        return {GATT_CHRC: {"Service": self.service.path, "UUID": self.uuid, "Flags": self.flags}}
+        # BlueZ drops a characteristic whose Service is a plain string ("Failed to obtain service path").
+        return {GATT_CHRC: {"Service": dbus.ObjectPath(self.service.path), "UUID": self.uuid,
+                            "Flags": dbus.Array(self.flags, signature="s")}}
 
     @dbus.service.method(PROP_IFACE, in_signature="s", out_signature="a{sv}")
     def GetAll(self, interface):
@@ -201,6 +204,23 @@ class Advertisement(dbus.service.Object):
         log("ble: advertisement released by BlueZ")
 
 
+def unblock_bluetooth() -> None:
+    """Lift an rfkill soft block on Bluetooth (Raspberry Pi OS can start with one: PowerState off-blocked)."""
+    for d in glob.glob("/sys/class/rfkill/rfkill*"):
+        try:
+            with open(os.path.join(d, "type")) as f:
+                if f.read().strip() != "bluetooth":
+                    continue
+            with open(os.path.join(d, "soft")) as f:
+                if f.read().strip() != "1":
+                    continue
+            with open(os.path.join(d, "soft"), "w") as f:
+                f.write("0")
+            log(f"ble: unblocked {os.path.basename(d)} (rfkill)")
+        except OSError as e:
+            log(f"ble: could not unblock {os.path.basename(d)}: {e}")
+
+
 def find_adapter(bus) -> str | None:
     objs = dbus.Interface(bus.get_object(BLUEZ, "/"), OM_IFACE).GetManagedObjects()
     for path, ifaces in objs.items():
@@ -223,6 +243,7 @@ def main() -> None:
     proto = bleproto.Protocol(api, api.code, hw[-4:].upper(), max_batch=st.max_batch, fail_limit=st.fail_limit,
                               fail_window=st.fail_window, idle_seconds=st.idle)
 
+    unblock_bluetooth()
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
     adapter = find_adapter(bus)
