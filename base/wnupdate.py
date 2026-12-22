@@ -43,7 +43,7 @@ MAX_DOWNLOAD = 30 * 1024 * 1024
 STATE_FILE = "update.json"
 OFF_VALUES = ("0", "no", "false", "off")
 # Units the Base software installs; kept with the previous version so a rollback restores them too.
-UNITS = ("wnbase.service", "wn-net.service", "wdx-agent.service", "wnbase-update.service", "wnbase-update.timer",
+UNITS = ("wnbase.service", "wn-net.service", "wn-ble.service", "wdx-agent.service", "wnbase-update.service", "wnbase-update.timer",
          "wnbase-update-boot.timer")
 UPLINK_TYPES = ("gsm", "802-3-ethernet", "802-11-wireless")
 START_WAIT = 90          # seconds a restarted service gets to come up with the new version
@@ -310,6 +310,8 @@ class Updater:
             reported = self.restart_wnbase()
             if not came_up(ver, (reported or {}).get("wnbase")):
                 return self.rollback_base(ver, cur, f"wnbase did not come up as {ver} (reported {reported})")
+            if self.changed("wnble.py") or self.changed("bleproto.py"):
+                self.run(["systemctl", "restart", "wn-ble.service"], 60)
             if self.changed("wnnet.py"):
                 # wn-net leaves a working home Wi-Fi connection as it is; it only re-reads its own code.
                 self.run(["systemctl", "restart", "wn-net.service"], 60)
