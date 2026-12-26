@@ -1,0 +1,32 @@
+#!/usr/sbin/nft -f
+# Optional firewall for a Wildlife Network Base: only what the Base itself serves is reachable from the network.
+# Off by default. Turn it on (needs the nftables package):
+#   sudo apt install nftables
+#   sudo cp /opt/wnbase/firewall.nft /etc/nftables.conf && sudo systemctl enable --now nftables
+# Turn it off again: sudo nft delete table inet wnbase && sudo systemctl disable nftables
+#
+# Only incoming connections to the Base are filtered, in a table of its own: Docker (BirdNET-Go) and
+# NetworkManager's hotspot keep their own tables for forwarding and sharing. SSH stays open, so a Base you
+# reach over SSH does not lock you out.
+table inet wnbase
+delete table inet wnbase
+table inet wnbase {
+  chain input {
+    type filter hook input priority filter; policy drop;
+    iif "lo" accept
+    ct state established,related accept
+    ct state invalid drop
+    # Containers (BirdNET-Go) talking to the Base
+    iifname "docker0" accept
+    iifname "br-*" accept
+    ip protocol icmp accept
+    ip6 nexthdr ipv6-icmp accept
+    # SSH, the dashboard and API (wnbase), BirdNET-Go's own page
+    tcp dport { 22, 80, 8080 } accept
+    # mDNS (<name>.local and the _wlnw-base._tcp service BirdEcho looks for)
+    udp dport 5353 accept
+    # The Base's hotspot hands out addresses and answers DNS for phones on it; DHCP replies on uplinks
+    udp dport { 53, 67, 68, 546 } accept
+    tcp dport 53 accept
+  }
+}

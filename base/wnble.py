@@ -9,7 +9,8 @@ Needs BlueZ and the Debian packages python3-dbus and python3-gi (installed by pr
 when they are there, so a Base that has not got them yet simply has no Bluetooth pickup.
 
 Settings ([ble] in /etc/wnbase/wnbase.ini): enabled, adv_interval_ms, max_batch, auth_fail_limit,
-auth_fail_window_seconds, idle_seconds, frame_gap_ms.
+auth_fail_window_seconds, idle_seconds, frame_gap_ms, legacy_auth (yes: also the version 1 sign-in of BirdEcho
+before 0.25, which a recorded sign-in can be guessed from; set no once every phone has the new BirdEcho).
 """
 
 import argparse
@@ -61,6 +62,7 @@ class Settings:
         self.fail_window = int(g("auth_fail_window_seconds", "600"))
         self.idle = int(g("idle_seconds", "120"))
         self.frame_gap_ms = int(g("frame_gap_ms", "8"))
+        self.legacy_auth = g("legacy_auth", "yes").lower() not in ("0", "no", "false", "off")
         self.wnbase = wnbase.Config(path)
 
 
@@ -241,7 +243,8 @@ def main() -> None:
     name = bleproto.ble_name(hw)
     api = bleproto.LocalApi(st.wnbase.port, st.wnbase.setup_code_file)
     proto = bleproto.Protocol(api, api.code, hw[-4:].upper(), max_batch=st.max_batch, fail_limit=st.fail_limit,
-                              fail_window=st.fail_window, idle_seconds=st.idle)
+                              fail_window=st.fail_window, idle_seconds=st.idle, salt=bleproto.kdf_salt(hw),
+                              legacy_auth=st.legacy_auth)
 
     unblock_bluetooth()
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)

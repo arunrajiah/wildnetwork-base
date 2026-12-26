@@ -58,7 +58,7 @@ fi
 
 # --- wnbase --------------------------------------------------------------------------------------------------
 install -d -m 755 /opt/wnbase
-for f in wnbase.py wnble.py bleproto.py wnupdate.py mic.py bngauth.py wnnet.py tzgrid.py tzgrid.dat hotspot.sh firstboot.sh ssh-key.sh birdnet-go-unit.sh birdnet-go-check.sh setup-file.sh; do
+for f in wnbase.py wnble.py bleproto.py wnupdate.py mic.py bngauth.py wnnet.py tzgrid.py tzgrid.dat hotspot.sh firstboot.sh ssh-key.sh birdnet-go-unit.sh birdnet-go-check.sh setup-file.sh firewall.nft; do
   install -m 755 "$SRC/base/$f" "/opt/wnbase/$f"
 done
 
@@ -136,6 +136,8 @@ max_batch = 200
 auth_fail_limit = 10
 auth_fail_window_seconds = 600
 idle_seconds = 120
+# Also the older sign-in of BirdEcho before 0.25 (weaker against a recorded sign-in); no once every phone is updated
+legacy_auth = yes
 INI
   say "Wrote /etc/wnbase/wnbase.ini"
 fi

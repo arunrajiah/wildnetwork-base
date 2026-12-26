@@ -7,6 +7,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -15,6 +16,9 @@ import wnupdate  # noqa: E402
 
 WIFI = "wn-uplink:802-11-wireless:wlan0\n"
 HOTSPOT_ONLY = "wn-hotspot:802-11-wireless:wlan0\nlo:loopback:lo\n"
+GH = wnupdate.RELEASE_FILES
+TAR_URL = GH + "v0.3.0/wnbase-0.3.0.tar.gz"
+SHA_URL = GH + "v0.3.0/wnbase-0.3.0.tar.gz.sha256"
 
 
 def tarball(version: str, extra: dict | None = None) -> bytes:
@@ -64,11 +68,28 @@ class Decisions(unittest.TestCase):
 
     def test_release_assets(self):
         rel = {"tag_name": "v0.3.0", "assets": [
-            {"name": "wnbase-0.3.0.tar.gz", "browser_download_url": "https://x/t"},
-            {"name": "wnbase-0.3.0.tar.gz.sha256", "browser_download_url": "https://x/s"}]}
-        self.assertEqual(wnupdate.release_assets(rel), ("0.3.0", "https://x/t", "https://x/s"))
+            {"name": "wnbase-0.3.0.tar.gz", "browser_download_url": GH + "v0.3.0/wnbase-0.3.0.tar.gz"},
+            {"name": "wnbase-0.3.0.tar.gz.sha256", "browser_download_url": GH + "v0.3.0/wnbase-0.3.0.tar.gz.sha256"}]}
+        self.assertEqual(wnupdate.release_assets(rel), ("0.3.0", GH + "v0.3.0/wnbase-0.3.0.tar.gz",
+                                                       GH + "v0.3.0/wnbase-0.3.0.tar.gz.sha256"))
+        # Files anywhere else (another repository, another host, another tag) are not update files.
+        for bad in ("https://evil.example/wnbase-0.3.0.tar.gz", GH.replace("wildnetwork-base", "fork") + "v0.3.0/wnbase-0.3.0.tar.gz",
+                    GH + "v0.2.0/wnbase-0.3.0.tar.gz", "http://github.com/arunrajiah/wildnetwork-base/releases/download/v0.3.0/wnbase-0.3.0.tar.gz"):
+            r = {**rel, "assets": [{**rel["assets"][0], "browser_download_url": bad}, rel["assets"][1]]}
+            self.assertEqual(wnupdate.release_assets(r)[1], None, bad)
         self.assertEqual(wnupdate.release_assets({"tag_name": "v0.2.2", "assets": []}), ("0.2.2", None, None))
         self.assertEqual(wnupdate.release_assets({**rel, "prerelease": True}), (None, None, None))
+
+    def test_only_fixed_update_sources(self):
+        for ok in (wnupdate.RELEASES_LATEST, GH + "v0.3.0/wnbase-0.3.0.tar.gz", "https://wlnw.org/agent/VERSION",
+                   "https://objects.githubusercontent.com/x", "http://127.0.0.1:80/api/info"):
+            self.assertTrue(wnupdate.allowed_url(ok), ok)
+        for bad in ("http://wlnw.org/agent/VERSION", "https://evil.example/agent/VERSION", "https://wlnw.org.evil.example/",
+                    "https://wlnw.org@evil.example/", "https://wlnw.org:8443/", "http://192.168.1.5/agent/wdx_agent.py",
+                    "file:///etc/passwd"):
+            self.assertFalse(wnupdate.allowed_url(bad), bad)
+        with self.assertRaises(ValueError):
+            wnupdate.http_get("https://evil.example/wdx_agent.py")
 
 
 class Run(unittest.TestCase):
@@ -92,8 +113,9 @@ class Run(unittest.TestCase):
         self.tar = tarball("0.3.0")
         self.sha = hashlib.sha256(self.tar).hexdigest() + "  wnbase-0.3.0.tar.gz\n"
         self.release = {"tag_name": "v0.3.0", "assets": [
-            {"name": "wnbase-0.3.0.tar.gz", "browser_download_url": "https://gh/t"},
-            {"name": "wnbase-0.3.0.tar.gz.sha256", "browser_download_url": "https://gh/s"}]}
+            {"name": "wnbase-0.3.0.tar.gz", "browser_download_url": TAR_URL},
+            {"name": "wnbase-0.3.0.tar.gz.sha256", "browser_download_url": SHA_URL}]}
+        self.agent_sha = None          # None: wlnw.org publishes no wdx_agent.py.sha256 (404)
         self.agent_latest = "0.4.6"
         self.agent_file = None
         self.wnbase_reports = None     # None: whatever /opt/wnbase/wnbase.py holds now
@@ -127,14 +149,18 @@ class Run(unittest.TestCase):
         self.fetched.append(url)
         if url == wnupdate.RELEASES_LATEST:
             return json.dumps(self.release).encode()
-        if url == "https://gh/t":
+        if url == TAR_URL:
             return self.tar
-        if url == "https://gh/s":
+        if url == SHA_URL:
             return self.sha.encode()
-        if url == "https://example.org/agent/VERSION":
+        if url == "https://wlnw.org/agent/VERSION":
             return self.agent_latest.encode() + b"\n"
-        if url == "https://example.org/agent/wdx_agent.py":
+        if url == "https://wlnw.org/agent/wdx_agent.py":
             return self.agent_file.encode()
+        if url == "https://wlnw.org/agent/wdx_agent.py.sha256":
+            if self.agent_sha is None:
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            return self.agent_sha.encode()
         if url.endswith("/api/info"):
             base = wnupdate.file_version(Path(self.tmp, "opt", "wnbase.py").read_text())
             return json.dumps({"software": {
@@ -175,7 +201,7 @@ class Run(unittest.TestCase):
         self.assertNotIn(["systemctl", "restart", "wn-net.service"], self.ran)            # wnnet.py unchanged
         n = len(self.fetched)
         self.assertEqual(self.updater().check()["lastResult"], "up to date")
-        self.assertNotIn("https://gh/t", self.fetched[n:])
+        self.assertNotIn(TAR_URL, self.fetched[n:])
 
     def test_rolls_back_when_new_version_does_not_come_up(self):
         self.wnbase_reports = "0.2.2"     # the new code never answers as 0.3.0
@@ -216,6 +242,22 @@ class Run(unittest.TestCase):
         self.assertEqual(st["lastResult"], "updated wdx-agent 0.4.6 -> 0.4.7")
         self.assertIn('"0.4.7"', self.agent.read_text())
         self.assertIn('"0.4.6"', Path(str(self.agent) + ".prev").read_text())
+
+    def test_agent_comes_from_wlnw_org_whatever_the_endpoint_says(self):
+        # wdx-agent.ini in setUp points at example.org: an endpoint someone changed must not become the update source.
+        self.release["tag_name"] = "v0.2.2"
+        self.agent_latest = "0.4.7"
+        self.agent_file = 'VERSION = "0.4.7"\ndef pending_batch():\n    pass\n'
+        self.agent_sha = "0" * 64 + "  wdx_agent.py\n"
+        st = self.updater().check()
+        self.assertIn("does not match its sha256", st["lastResult"])
+        self.assertFalse(any("example.org" in u for u in self.fetched))
+        self.assertIn('"0.4.6"', self.agent.read_text())
+        self.agent_sha = hashlib.sha256(self.agent_file.encode()).hexdigest() + "  wdx_agent.py\n"
+        self.agent_active = True
+        self.agent_journal = "wdx-agent 0.4.7 source=birdnet-go\n"
+        st = self.updater().check()
+        self.assertEqual(st["lastResult"], "updated wdx-agent 0.4.6 -> 0.4.7")
 
     def test_agent_rolls_back(self):
         self.release["tag_name"] = "v0.2.2"

@@ -2,6 +2,7 @@ import configparser
 import http.client
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "base"))
 import wnbase  # noqa: E402
+import bleproto  # noqa: E402
 
 AGENT = os.environ.get("WDX_AGENT_PY", str(ROOT.parent / "wdx-agent" / "wdx_agent.py"))
 
@@ -101,11 +103,15 @@ class Server(unittest.TestCase):
             return 0, ""
         return 127, ""  # nmcli, mmcli, docker and systemctl are absent in tests
 
-    def req(self, method, path, body=None, code=None):
+    def req(self, method, path, body=None, code=None, token=None, host=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         headers = {"content-type": "application/json"}
         if code is not None:
             headers["X-Setup-Code"] = code
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        if host is not None:
+            headers["Host"] = host
         c.request(method, path, json.dumps(body) if body is not None else None, headers)
         r = c.getresponse()
         data = r.read()
@@ -119,7 +125,7 @@ class Server(unittest.TestCase):
         self.assertEqual(info["model"], "wildnetwork-base")
         self.assertTrue(info["configured"])
         self.assertEqual(info["latitude"], 42.36)
-        self.assertEqual(r.getheader("access-control-allow-origin"), "*")
+        self.assertIsNone(r.getheader("access-control-allow-origin"))  # no CORS: other web pages cannot read it
         self.assertNotIn("wn_secret_key", json.dumps(info))
         s = self.app.settings()
         self.assertEqual(info["deploymentId"], f"{s.system}:{s.station_id}")  # same id the agent's events carry
@@ -128,14 +134,14 @@ class Server(unittest.TestCase):
     def test_setup_code_file_is_private(self):
         code = Path(self.app.cfg.setup_code_file).read_text().strip()
         self.assertEqual(code, self.app.setup_code)
-        self.assertEqual(len(code), 8)
+        self.assertEqual(len(code), 12)
         self.assertEqual(os.stat(self.app.cfg.setup_code_file).st_mode & 0o777, 0o600)
 
     def test_config_needs_the_code_and_writes_ini(self):
         st, res, _ = self.req("POST", "/api/config", {"name": "Hill"}, code="WRONG123")
         self.assertEqual(st, 403)
         st, res, _ = self.req("POST", "/api/config", {"name": "Hill"})
-        self.assertEqual(st, 403)
+        self.assertEqual(st, 401)
         body = {"name": "Hill top", "latitude": 51.5, "longitude": -0.12, "roundCoords": 1,
                 "apiKey": "wn_new_key", "deviceId": "wnb_1", "apn": "internet"}
         st, res, _ = self.req("POST", "/api/config", body, code=self.app.setup_code.lower())
@@ -188,7 +194,7 @@ class Server(unittest.TestCase):
         self.assertEqual(self.req("POST", "/api/ack", {"cursor": 1}, code=self.app.setup_code)[0], 429)
 
     def test_pickup_and_ack(self):
-        st, res, _ = self.req("GET", "/api/detections?limit=50")
+        st, res, _ = self.req("GET", "/api/detections?limit=50", code=self.app.setup_code)
         self.assertEqual(st, 200)
         self.assertEqual(res["cursor"], {"d": 4})
         self.assertEqual([e["eventId"] for e in res["events"]], ["birdnet-go:station1:77", "birdnet-go:station1:d4"])
@@ -196,29 +202,29 @@ class Server(unittest.TestCase):
         self.assertEqual(st, 409)
         st, ack, _ = self.req("POST", "/api/ack", {"cursor": res["cursor"]}, code=self.app.setup_code)
         self.assertEqual((st, ack), (200, {"ok": True, "advanced": True}))
-        st, res, _ = self.req("GET", "/api/detections")
+        st, res, _ = self.req("GET", "/api/detections", code=self.app.setup_code)
         self.assertEqual((res["cursor"], res["events"]), (None, []))
 
     def test_limit_moves_cursor_only_past_returned_events(self):
-        st, res, _ = self.req("GET", "/api/detections?limit=1")
+        st, res, _ = self.req("GET", "/api/detections?limit=1", code=self.app.setup_code)
         self.assertEqual((len(res["events"]), res["cursor"]), (1, {"d": 3}))  # skipped rows 2 and 3 ride along
 
     def test_pickup_skips_detections_at_or_before_start_after(self):
         # Row 1 was shared from the phone already; rows 2 and 3 are skipped anyway; only row 4 is new.
         cut = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(time.time()) - 1500))
         Path(self.ini).write_text(Path(self.ini).read_text() + f"start_after = {cut}\n")
-        st, res, _ = self.req("GET", "/api/detections?limit=50")
+        st, res, _ = self.req("GET", "/api/detections?limit=50", code=self.app.setup_code)
         self.assertEqual((res["cursor"], [e["eventId"] for e in res["events"]]), ({"d": 4}, ["birdnet-go:station1:d4"]))
-        st, res, _ = self.req("GET", "/api/detections?limit=1")
+        st, res, _ = self.req("GET", "/api/detections?limit=1", code=self.app.setup_code)
         self.assertEqual(len(res["events"]), 1)
 
     def test_pickup_with_everything_before_start_after_still_moves_the_cursor(self):
         Path(self.ini).write_text(Path(self.ini).read_text() + "start_after = 2999-01-01T00:00:00Z\n")
-        st, res, _ = self.req("GET", "/api/detections")
+        st, res, _ = self.req("GET", "/api/detections", code=self.app.setup_code)
         self.assertEqual((res["cursor"], res["events"]), ({"d": 4}, []))
         st, ack, _ = self.req("POST", "/api/ack", {"cursor": res["cursor"]}, code=self.app.setup_code)
         self.assertEqual((st, ack["advanced"]), (200, True))
-        st, res, _ = self.req("GET", "/api/detections")
+        st, res, _ = self.req("GET", "/api/detections", code=self.app.setup_code)
         self.assertEqual(res["cursor"], None)
 
     def test_status(self):
@@ -235,18 +241,19 @@ class Server(unittest.TestCase):
         self.assertEqual(rows[-1]["clip"], "a.wav")
 
     def test_clips(self):
-        st, data, r = self.req("GET", "/clips/a.wav")
+        self.assertEqual(self.req("GET", "/clips/a.wav")[0], 401)    # home network: the code or token is needed
+        st, data, r = self.req("GET", "/clips/a.wav", token=self.app.token())
         self.assertEqual((st, data, r.getheader("content-type")), (200, b"RIFF0000WAVEdata", "audio/wav"))
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
-        c.request("GET", "/clips/a.wav", headers={"Range": "bytes=4-7"})
+        c.request("GET", "/clips/a.wav", headers={"Range": "bytes=4-7", "X-Setup-Code": self.app.setup_code})
         r = c.getresponse()
         self.assertEqual((r.status, r.read()), (206, b"0000"))
         c.close()
         for bad in ("/clips/..%2Fetc%2Fpasswd", "/clips/..%2Fsecret.wav", "/clips/../secret.wav",
                     "/clips/%2E%2E%2F%2E%2E%2Fsecret.wav", "/clips/.hidden.wav"):
-            st, _, _ = self.req("GET", bad)
+            st, _, _ = self.req("GET", bad, code=self.app.setup_code)
             self.assertIn(st, (400, 404), bad)
-        self.assertEqual(self.req("GET", "/clips/missing.wav")[0], 404)
+        self.assertEqual(self.req("GET", "/clips/missing.wav", code=self.app.setup_code)[0], 404)
 
     def test_dashboard(self):
         st, data, r = self.req("GET", "/")
@@ -271,6 +278,80 @@ class Server(unittest.TestCase):
 
     def test_unknown_path(self):
         self.assertEqual(self.req("GET", "/api/nope")[0], 404)
+
+    def test_exact_location_needs_the_code_or_token(self):
+        Path(self.ini).write_text(Path(self.ini).read_text().replace("latitude = 42.36", "latitude = 42.361234"))
+        st, info, _ = self.req("GET", "/api/info")
+        self.assertEqual((info["latitude"], info.get("locationRounded")), (42.36, True))
+        st, info, _ = self.req("GET", "/api/info", code=self.app.setup_code)
+        self.assertEqual(info["latitude"], 42.361234)
+        self.assertNotIn("locationRounded", info)
+        st, info, _ = self.req("GET", "/api/info", token=self.app.token())
+        self.assertEqual(info["latitude"], 42.361234)
+        st, info, _ = self.req("GET", "/api/info", token="0" * 64)   # wrong token: rounded, not an error
+        self.assertEqual((st, info["latitude"]), (200, 42.36))
+
+    def test_detections_need_the_code_or_token(self):
+        self.assertEqual(self.req("GET", "/api/detections")[0], 401)
+        self.assertEqual(self.req("GET", "/api/detections", code="WRONGWRONG")[0], 403)
+        st, res, _ = self.req("GET", "/api/detections", token=self.app.token())
+        self.assertEqual((st, res["cursor"]), (200, {"d": 4}))
+
+    def test_token_is_worked_out_from_the_code(self):
+        info = self.req("GET", "/api/info")[1]
+        a = info["auth"]
+        self.assertEqual((a["token"], a["kdf"]["alg"], a["salt"]), (1, "scrypt", "wlnw-base-1:" + self.app.hw.lower()))
+        key = bleproto.setup_key(display_code_lower(self.app.setup_code), a["salt"])
+        self.assertEqual(bleproto.lan_token(key), self.app.token())
+        st, res, _ = self.req("POST", "/api/config", {"name": "By token"}, token=self.app.token())
+        self.assertEqual(st, 200, res)
+        self.assertEqual(self.req("POST", "/api/config", {"name": "x"}, token="ab" * 32)[0], 403)
+
+    def test_no_cors_and_no_foreign_host_names(self):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("OPTIONS", "/api/config", headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "POST"})
+        r = c.getresponse()
+        r.read()
+        c.close()
+        self.assertEqual(r.status, 405)
+        self.assertIsNone(r.getheader("access-control-allow-origin"))
+        for ok in ("10.42.0.1", "192.168.1.20:80", "wildnetwork-base-ab12.local", "wildnetwork-base-ab12", "[fe80::1]:80",
+                   "localhost", "base.home.arpa"):
+            self.assertEqual(self.req("GET", "/api/status", host=ok)[0], 200, ok)
+        for bad in ("evil.example", "rebind.attacker.com:80"):   # a public name pointed at the Base (DNS rebinding)
+            self.assertEqual(self.req("GET", "/api/status", host=bad)[0], 421, bad)
+
+    def test_wrong_tokens_from_everywhere_are_limited_too(self):
+        now = time.monotonic()
+        self.app.fails_all.extend([now] * wnbase.FAIL_LIMIT_ALL)
+        self.assertEqual(self.req("POST", "/api/config", {"name": "x"}, code=self.app.setup_code)[0], 429)
+
+
+def display_code_lower(code):
+    return "-".join(code[i:i + 4] for i in range(0, len(code), 4)).lower()   # typed with dashes, lower case
+
+
+class SetupCode(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = f"{self.tmp}/setup-code"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_new_codes_are_12_characters_shown_in_groups(self):
+        code, made = wnbase.ensure_setup_code(self.path)
+        self.assertTrue(made)
+        self.assertEqual(len(code), 12)
+        self.assertRegex(wnbase.display_code(code), r"^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$")
+        self.assertEqual(wnbase.hotspot_password(code), "wn-" + wnbase.display_code(code))
+
+    def test_older_8_character_codes_are_kept(self):
+        Path(self.path).write_text("ABCD2345\n")
+        self.assertEqual(wnbase.ensure_setup_code(self.path), ("ABCD2345", False))
+        self.assertEqual(wnbase.hotspot_password("ABCD2345"), "wn-ABCD2345")   # the label of an older Base stays right
+        code, made = wnbase.ensure_setup_code(self.path, renew=True)
+        self.assertTrue(made and len(code) == 12 and code != "ABCD2345")
 
 
 class Registration(unittest.TestCase):
