@@ -14,6 +14,10 @@ How it works (version 1):
   - Sign-in proves both sides know the setup code (the one on the label and in wildnetwork-setup.txt) without
     sending it: hello gives the Base's random nonce, the phone sends its own nonce and an HMAC over both, the Base
     answers with its own HMAC. Both then derive the session keys.
+  - Version 2 (Base 0.5.0): the HMAC key is not the setup code itself but scrypt(setup code, salt) (setup_key), so a
+    recorded sign-in cannot be used to try every possible code quickly. hello carries the salt and the scrypt
+    cost; the phone says {"op": "auth", "v": 2, ...}. A phone that leaves out "v" signs in the version 1 way while
+    [ble] legacy_auth is on (the default, for older BirdEcho versions).
   - After sign-in each message is encrypted with an HMAC-SHA256 keystream (counter mode) and ends with a 16 byte
     HMAC tag, which is also the checksum of the whole message. Only the Python standard library is used.
   - Pickup is the Wi-Fi pickup: "fetch" is GET /api/detections and "ack" is POST /api/ack on the Base's own local
@@ -30,7 +34,11 @@ import urllib.error
 import urllib.request
 import zlib
 
-VERSION = 1
+VERSION = 2
+# scrypt over the setup code (setup_key): the same key signs Bluetooth sessions (version 2) and makes the token of
+# the Wi-Fi API (lan_token). About 16 MB and a fraction of a second per try on a Raspberry Pi or a phone.
+KDF = {"alg": "scrypt", "n": 2 ** 14, "r": 8, "p": 1}
+SALT_PREFIX = "wlnw-base-1:"
 SERVICE_UUID = "f6490001-d1ad-4be4-b50d-bf225680c607"
 RX_UUID = "f6490002-d1ad-4be4-b50d-bf225680c607"     # phone -> Base: requests (write)
 TX_UUID = "f6490003-d1ad-4be4-b50d-bf225680c607"     # Base -> phone: responses (notify)
@@ -59,10 +67,46 @@ def _mac(key: bytes, *parts: bytes) -> bytes:
     return hmac.new(key, b"".join(parts), hashlib.sha256).digest()
 
 
-def session_keys(code: str, base_nonce: bytes, phone_nonce: bytes) -> dict:
-    """Keys of one session. The setup code is compared the way the Wi-Fi API does (trimmed, upper case)."""
-    k = _mac(code.strip().upper().encode(), b"wlnw-ble-1", base_nonce, phone_nonce)
+def normalize_code(code: str) -> str:
+    """The setup code the way it is compared everywhere: upper case, without spaces or dashes ("abcd-efgh")."""
+    return "".join(str(code or "").split()).replace("-", "").upper()
+
+
+def kdf_salt(hw: str) -> str:
+    """scrypt salt of one Base: its hardware id (shown in /api/info), so no table of codes works for every Base."""
+    return SALT_PREFIX + str(hw or "").strip().lower()
+
+
+_key_cache: dict[tuple[str, str], bytes] = {}
+
+
+def setup_key(code: str, salt: str) -> bytes:
+    """scrypt(setup code, salt): slow on purpose, kept in memory once made (the code rarely changes)."""
+    ck = (normalize_code(code), salt)
+    if ck not in _key_cache:
+        _key_cache.clear()
+        _key_cache[ck] = hashlib.scrypt(ck[0].encode(), salt=salt.encode(), n=KDF["n"], r=KDF["r"], p=KDF["p"],
+                                        maxmem=64 * 1024 * 1024, dklen=32)
+    return _key_cache[ck]
+
+
+def lan_token(key: bytes) -> str:
+    """Token for the Wi-Fi API (Authorization: Bearer ...), worked out from the setup key on both sides."""
+    return _mac(key, b"wlnw-lan-token-1").hex()
+
+
+def _keys(k: bytes) -> dict:
     return {"phone": _mac(k, b"phone"), "base": _mac(k, b"base"), "enc": _mac(k, b"enc"), "tag": _mac(k, b"tag")}
+
+
+def session_keys(code: str, base_nonce: bytes, phone_nonce: bytes) -> dict:
+    """Version 1 keys (older BirdEcho): HMAC keyed with the setup code itself."""
+    return _keys(_mac(normalize_code(code).encode(), b"wlnw-ble-1", base_nonce, phone_nonce))
+
+
+def session_keys_v2(key: bytes, base_nonce: bytes, phone_nonce: bytes) -> dict:
+    """Version 2 keys: HMAC keyed with setup_key(code, salt)."""
+    return _keys(_mac(key, b"wlnw-ble-2", base_nonce, phone_nonce))
 
 
 def keystream_xor(key: bytes, msgno: int, data: bytes) -> bytes:
@@ -136,8 +180,11 @@ class Protocol:
     """
 
     def __init__(self, backend, code, short_id: str, max_batch: int = 200, fail_limit: int = 10,
-                 fail_window: int = 600, idle_seconds: int = 120, clock=time.monotonic):
+                 fail_window: int = 600, idle_seconds: int = 120, clock=time.monotonic, salt: str = "",
+                 legacy_auth: bool = True):
         self.backend, self.code, self.short_id = backend, code, short_id
+        self.salt = salt or kdf_salt(short_id)
+        self.legacy_auth = legacy_auth
         self.max_batch, self.fail_limit, self.fail_window, self.idle = max_batch, fail_limit, fail_window, idle_seconds
         self.clock = clock
         self.sessions: dict[str, Session] = {}
@@ -201,7 +248,7 @@ class Protocol:
             s = self.sessions[device] = Session(device, cid)
             s.seen = self.clock()
             return self._send(s, {"re": "hello", "cid": cid, "v": VERSION, "id": self.short_id,
-                                  "nonce": s.nonce.hex()}, mtu, sealed=False)
+                                  "nonce": s.nonce.hex(), "salt": self.salt, "kdf": KDF}, mtu, sealed=False)
         if s is None:
             return self._plain(str(req.get("cid") or "")[:32], op, "say hello first", mtu)
 
@@ -215,7 +262,12 @@ class Protocol:
                 return self._plain(s.cid, op, "bad request", mtu)
             if len(phone_nonce) < 16:
                 return self._plain(s.cid, op, "bad request", mtu)
-            keys = session_keys(self.code(), s.nonce, phone_nonce)
+            if req.get("v") == 2:
+                keys = session_keys_v2(setup_key(self.code(), self.salt), s.nonce, phone_nonce)
+            elif self.legacy_auth:
+                keys = session_keys(self.code(), s.nonce, phone_nonce)
+            else:
+                return self._plain(s.cid, op, "update BirdEcho to sign in to this Base", mtu)
             if not hmac.compare_digest(mac, keys["phone"]):
                 self.fails.append(self.clock())
                 return self._plain(s.cid, op, "wrong setup code", mtu)
@@ -260,14 +312,15 @@ class LocalApi:
 
     def code(self) -> str:
         with open(self.code_file) as f:
-            return f.read().strip()
+            return normalize_code(f.read())
 
     def call(self, method: str, path: str, body: dict | None = None, timeout: int = 30) -> dict:
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(self.url + path, data=data, method=method)
+        # The phone signed in with the setup code, so it may do what the code allows on the Wi-Fi API.
+        req.add_header("X-Setup-Code", self.code())
         if body is not None:
             req.add_header("Content-Type", "application/json")
-            req.add_header("X-Setup-Code", self.code())
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read() or b"{}")

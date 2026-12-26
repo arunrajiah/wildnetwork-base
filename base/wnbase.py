@@ -8,6 +8,7 @@ imported from its own file so there is one copy of that logic. Standard library 
 Usage:
   wnbase.py --config /etc/wnbase/wnbase.ini          run the service
   wnbase.py --config ... --setup-code                print the setup code (created on first use)
+  wnbase.py --config ... --new-setup-code            replace it with a new 12 character code
   wnbase.py --config ... --hotspot-env               print "ifname<TAB>ssid<TAB>password<TAB>force" for hotspot.sh
   wnbase.py --hardware-id                            print the hardware id (Raspberry Pi serial number)
 """
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import ipaddress
 import configparser
 import hashlib
 import hmac
@@ -53,12 +55,19 @@ try:
     import wnupdate  # wnupdate.py next to this file: automatic updates (its switch and last result)
 except ImportError:
     wnupdate = None
+import bleproto  # noqa: E402  bleproto.py next to this file: the setup key (scrypt) and the Wi-Fi API token
 
 VERSION = "0.4.0"
 CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # no I, L, O, 0 or 1
-CODE_LENGTH = 8
+CODE_LENGTH = 12       # new codes, shown in groups of 4 (ABCD-EFGH-JKMN): about 59 bits
+CODE_LENGTHS = (8, 12)  # 8: Bases set up before 0.5.0 keep the code on their label
 FAIL_LIMIT = 10        # wrong setup codes allowed per client address ...
 FAIL_WINDOW = 600      # ... in this many seconds
+FAIL_LIMIT_ALL = 30    # ... and from all addresses together
+HOTSPOT_ADDR = "10.42.0.1"   # the Base's own address on its hotspot (NetworkManager shared mode)
+# Host names a browser may use for the dashboard; anything else (a public name pointed at the Base, DNS rebinding)
+# is refused. IP addresses and names without a dot are always allowed.
+LOCAL_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".localhost")
 MAX_BODY = 64 * 1024
 RECENT_MAX = 200
 REGISTER_EVERY = 300        # seconds between registration checks
@@ -175,12 +184,27 @@ def hotspot_ssid(cfg: Config, hw: str) -> str:
     return f"{cfg.hotspot_ssid_prefix}{hw[-4:].upper()}"
 
 
-def ensure_setup_code(path: str) -> tuple[str, bool]:
-    """Return (code, created). The code is made once per device and kept in a root-only file."""
+def valid_code(code: str) -> bool:
+    return len(code) in CODE_LENGTHS and all(c in CODE_ALPHABET for c in code)
+
+
+def display_code(code: str) -> str:
+    """How the code is shown and printed: 12 characters in groups of 4 (ABCD-EFGH-JKMN); older 8 as they are."""
+    return "-".join(code[i:i + 4] for i in range(0, 12, 4)) if len(code) == 12 else code
+
+
+def hotspot_password(code: str) -> str:
+    """The hotspot's Wi-Fi password: wn- and the code as shown (wn-ABCD-EFGH-JKMN, or wn-ABCDEFGH on older Bases)."""
+    return f"wn-{display_code(code)}"
+
+
+def ensure_setup_code(path: str, renew: bool = False) -> tuple[str, bool]:
+    """Return (code, created). The code is made once per device and kept in a root-only file. A code of an older
+    length stays (it is on the label); renew=True makes a new one of today's length."""
     p = Path(path)
     try:
-        code = p.read_text().strip().upper()
-        if len(code) == CODE_LENGTH and all(c in CODE_ALPHABET for c in code):
+        code = bleproto.normalize_code(p.read_text())
+        if valid_code(code) and not renew:
             return code, False
     except FileNotFoundError:
         pass
@@ -381,11 +405,14 @@ class App:
         self.run = runner or run_command
         self.setup_code, created = ensure_setup_code(cfg.setup_code_file)
         if created:
-            log(f"new setup code {self.setup_code} (stored in {cfg.setup_code_file}; hotspot password is wn-{self.setup_code})")
+            log(f"new setup code made (stored in {cfg.setup_code_file}; print it with --setup-code)")
         self.hw = hardware_id()
+        self.salt = bleproto.kdf_salt(self.hw)
+        self._token: str | None = None
         self.lock = threading.Lock()
         self.served_cursor: str | None = None
         self.fails: dict[str, deque] = defaultdict(deque)
+        self.fails_all: deque = deque()
         self._bng: tuple[float, str | None] | None = None
         self._mic: tuple[float, dict] | None = None
         self._net: tuple[float, dict] | None = None
@@ -628,17 +655,40 @@ class App:
     def clips_dir(self, s) -> str:
         return self.cfg.clips_dir or os.path.join(os.path.dirname(self.db_path(s)), "clips")
 
-    def check_code(self, ip: str, given: str) -> None:
+    def token(self) -> str:
+        """The Wi-Fi API token: worked out from the setup code (scrypt, bleproto.setup_key), never stored or sent by
+        the Base. BirdEcho works out the same one and sends it instead of the setup code."""
+        if self._token is None:
+            self._token = bleproto.lan_token(bleproto.setup_key(self.setup_code, self.salt))
+        return self._token
+
+    def auth_info(self) -> dict:
+        """What an app needs to work out the token (/api/info `auth`)."""
+        return {"token": 1, "salt": self.salt, "kdf": bleproto.KDF}
+
+    def check_code(self, ip: str, given: str, token: str = "") -> None:
+        """Accept the setup code (X-Setup-Code) or the token (Authorization: Bearer); wrong ones are counted per
+        address and for all addresses together."""
         now = time.monotonic()
         with self.lock:
             q = self.fails[ip]
-            while q and now - q[0] > FAIL_WINDOW:
-                q.popleft()
-            if len(q) >= FAIL_LIMIT:
+            for d in (q, self.fails_all):
+                while d and now - d[0] > FAIL_WINDOW:
+                    d.popleft()
+            if len(q) >= FAIL_LIMIT or len(self.fails_all) >= FAIL_LIMIT_ALL:
                 raise ApiError(429, "too many wrong setup codes; wait 10 minutes")
-            if hmac.compare_digest(given.strip().upper().encode(), self.setup_code.encode()):
-                return
-            q.append(now)
+        ok = False
+        if token:
+            ok = hmac.compare_digest(token.strip().lower().encode(), self.token().encode())
+        elif given:
+            ok = hmac.compare_digest(bleproto.normalize_code(given).encode(), self.setup_code.encode())
+        if ok:
+            return
+        with self.lock:
+            self.fails[ip].append(now)
+            self.fails_all.append(now)
+        if not token and not given:
+            raise ApiError(401, "setup code needed")
         raise ApiError(403, "wrong setup code")
 
     @staticmethod
@@ -705,12 +755,14 @@ class App:
 
     # --- endpoints ---------------------------------------------------------------------------------------
 
-    def info(self) -> dict:
+    def info(self, exact: bool = True) -> dict:
+        """exact=False (asked from the home network without the setup code or token): the location rounded to 2
+        decimals (about 1 km), as Wildlife Network shows it."""
         try:
             s = self.settings()
         except ApiError:
             s = None
-        return {
+        res = {
             "hardwareId": self.hw, "model": "wildnetwork-base", "hostname": socket.gethostname(),
             "software": {"wnbase": VERSION, "wdx-agent": getattr(self.agent, "VERSION", None),
                          "birdnetGo": self.birdnet_go_version()},
@@ -731,7 +783,14 @@ class App:
             "alerts": self.alerts_info(),
             # Bluetooth pickup: the advertised name, so an app can find this Base by Bluetooth (wnble.py)
             "ble": {"enabled": self.cfg.ble_enabled, "name": f"WLNW-{self.hw[-4:].upper()}"},
+            "auth": self.auth_info(),
         }
+        if not exact:
+            for k in ("latitude", "longitude"):
+                if res[k] is not None:
+                    res[k] = round(res[k], 2)
+            res["locationRounded"] = True
+        return res
 
     # --- pausing Wildlife Network's alert emails about this Base ------------------------------------------
 
@@ -1565,7 +1624,7 @@ const up=i.update||{};$('upd').textContent=up.lastCheck?'Last update check '+ago
 $('hw').textContent='Hardware '+i.hardwareId+(i.configured?'':' . not set up yet');
 const tzw={setting:'set in Setup',location:'from the location',system:'system setting'};
 $('foot').textContent=(i.timezone?'Time zone '+i.timezone+' ('+(tzw[i.timezoneSource]||i.timezoneSource)+')'+(i.birdnetGoTimezone&&i.birdnetGoTimezone!==i.timezone?', BirdNET-Go still on '+i.birdnetGoTimezone:'')+' . ':'')+'wnbase '+i.software.wnbase+' . wdx-agent '+(i.software['wdx-agent']||'?')+(i.software.birdnetGo?' . BirdNET-Go '+i.software.birdnetGo:'');
-if(!filled){filled=true;$('f-name').value=i.name||'';$('f-lat').value=i.latitude??'';$('f-lon').value=i.longitude??'';$('f-dev').value=i.deviceId||'';$('f-test').checked=!!i.test;tzInit=i.timezoneSetting||'';$('f-tz').value=tzInit;const u=i.update||{};autoInit=u.auto!==false;$('f-auto').checked=autoInit;if(!i.configured)$('setup').open=true}}
+if(!filled){filled=true;$('f-name').value=i.name||'';$('f-lat').value=i.locationRounded?'':i.latitude??'';$('f-lon').value=i.locationRounded?'':i.longitude??'';if(i.locationRounded)$('f-lat').placeholder=$('f-lon').placeholder='unchanged';$('f-dev').value=i.deviceId||'';$('f-test').checked=!!i.test;tzInit=i.timezoneSetting||'';$('f-tz').value=tzInit;const u=i.update||{};autoInit=u.auto!==false;$('f-auto').checked=autoInit;if(!i.configured)$('setup').open=true}}
 async function loadStatus(){const s=await j('/api/status');const h=$('health');h.replaceChildren();
 const b=s.battery;h.append(tile('Battery',b&&b.percent!=null?b.percent+'%'+(b.charging?' (charging)':''):'n/a'));
 h.append(tile('Storage free',s.storage?(s.storage.freeMb/1000).toFixed(1)+' GB':'n/a'));
@@ -1574,9 +1633,13 @@ h.append(tile('Last upload',ago(s.lastUpload)));
 h.append(tile('Waiting to send',s.queue?(s.queue.pending>=500?'500+':String(s.queue.pending)):'n/a'));
 const n=s.network||{};let net=n.uplink?n.uplink.toUpperCase():'offline';if(n.cellular&&n.cellular.signalPercent!=null)net+=' '+n.cellular.signalPercent+'%';
 h.append(tile('Network',net));$('dot').className='dot '+(s.error?'bad':'ok');$('err').textContent=s.error||''}
-function play(btn,clip){if(playing===btn){audio.pause();return}if(audio)audio.pause();
-audio=new Audio('/clips/'+encodeURIComponent(clip));playing=btn;btn.textContent='■';
-const reset=()=>{btn.textContent='▶';if(playing===btn)playing=null};audio.onended=reset;audio.onpause=reset;audio.onerror=()=>{reset();btn.textContent='!'};audio.play().catch(reset)}
+async function play(btn,clip){if(playing===btn){audio.pause();return}if(audio)audio.pause();
+const code=$('f-code').value.trim();playing=btn;btn.textContent='■';
+const reset=()=>{btn.textContent='▶';if(playing===btn)playing=null};
+let src;try{const r=await fetch('/clips/'+encodeURIComponent(clip),{headers:code?{'x-setup-code':code}:{}});
+if(r.status===401||r.status===403){reset();$('err').textContent='To play recordings from your home Wi-Fi, enter the setup code under Setup first (not needed when the phone is on the hotspot of the Base).';return}
+if(!r.ok)throw new Error();src=URL.createObjectURL(await r.blob())}catch(e){reset();btn.textContent='!';return}
+audio=new Audio(src);audio.onended=reset;audio.onpause=reset;audio.onerror=()=>{reset();btn.textContent='!'};audio.play().catch(reset)}
 async function loadRecent(){const r=await j('/api/recent?hours=24');const ul=$('list');if(playing)return;ul.replaceChildren();
 if(!r.detections.length){ul.append(el('li','empty','No detections in the last 24 hours.'));return}
 for(const d of r.detections){const li=el('li');const t=new Date(d.time);
@@ -1622,20 +1685,16 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch("POST")
 
     def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        # No CORS: web pages elsewhere may not read or change the Base (the app is native, the dashboard is served
+        # from here).
+        self.send_body(405, b"", "text/plain", extra={"Allow": "GET, POST"})
 
-    def send_body(self, status: int, body: bytes, ctype: str, cors: bool = False, extra: dict | None = None):
+    def send_body(self, status: int, body: bytes, ctype: str, extra: dict | None = None):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        if cors:
-            self.send_header("Access-Control-Allow-Origin", "*")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -1643,8 +1702,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def send_json(self, obj, status: int = 200):
-        self.send_body(status, json.dumps(obj, separators=(",", ":")).encode(), "application/json; charset=utf-8",
-                       cors=self.command == "GET")
+        self.send_body(status, json.dumps(obj, separators=(",", ":")).encode(), "application/json; charset=utf-8")
 
     def read_json(self) -> dict:
         try:
@@ -1669,33 +1727,82 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raise ApiError(400, f"invalid {key}")
 
+    def bearer(self) -> str:
+        a = (self.headers.get("Authorization") or "").strip()
+        return a[7:].strip() if a[:7].lower() == "bearer " else ""
+
+    def has_credentials(self) -> bool:
+        return bool(self.bearer() or (self.headers.get("X-Setup-Code") or "").strip())
+
+    def authorize(self, app: "App") -> None:
+        """The setup code or the token is required (raises 401, 403 or 429)."""
+        app.check_code(self.client_address[0], self.headers.get("X-Setup-Code") or "", self.bearer())
+
+    def on_hotspot(self) -> bool:
+        """The request came in on the Base's own hotspot, whose Wi-Fi password is made from the setup code."""
+        try:
+            return self.connection.getsockname()[0] == HOTSPOT_ADDR
+        except (OSError, IndexError):
+            return False
+
+    def trusted(self, app: "App") -> bool:
+        """Exact location, detections and recordings: on the hotspot, or with the setup code or token."""
+        if self.has_credentials():
+            self.authorize(app)
+            return True
+        return self.on_hotspot()
+
+    def host_allowed(self) -> bool:
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return True
+        if host.startswith("["):
+            host = host[1:].split("]", 1)[0]
+        elif host.count(":") == 1:
+            host = host.split(":", 1)[0]
+        host = host.rstrip(".")
+        try:
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            pass
+        return host == "localhost" or "." not in host or host.endswith(LOCAL_SUFFIXES)
+
     def dispatch(self, method: str):
         app: App = self.server.app  # type: ignore[attr-defined]
         u = urlsplit(self.path)
         q = parse_qs(u.query)
         try:
+            if not self.host_allowed():
+                raise ApiError(421, "open the Base by its address or <name>.local")
             if method == "GET":
                 if u.path in ("/", "/index.html"):
                     return self.send_body(200, DASHBOARD.encode(), "text/html; charset=utf-8", extra={
                         "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; "
-                                                   "style-src 'unsafe-inline'; media-src 'self'; img-src 'self' data:"})
+                                                   "style-src 'unsafe-inline'; media-src 'self' blob:; img-src 'self' data:"})
                 if u.path == "/api/info":
-                    return self.send_json(app.info())
+                    try:
+                        exact = self.trusted(app)
+                    except ApiError:   # a wrong or old code only costs the exact location here
+                        exact = False
+                    return self.send_json(app.info(exact=exact))
                 if u.path == "/api/status":
                     return self.send_json(app.status())
-                if u.path == "/api/detections":
-                    return self.send_json(app.detections(self.int_param(q, "limit", 500, 1, 500)))
                 if u.path == "/api/recent":
                     return self.send_json(app.recent(self.int_param(q, "hours", 24, 1, 168)))
-                if u.path.startswith("/clips/"):
+                if u.path == "/api/detections" or u.path.startswith("/clips/"):
+                    if not self.trusted(app):
+                        raise ApiError(401, "setup code needed (or join the Base's own Wi-Fi)")
+                    if u.path == "/api/detections":
+                        return self.send_json(app.detections(self.int_param(q, "limit", 500, 1, 500)))
                     return self.send_clip(app.clip_path(u.path[len("/clips/"):]))
             elif method == "POST":
                 if u.path == "/api/birdnet-go-password":
-                    app.check_code(self.client_address[0], self.headers.get("X-Setup-Code") or "")
+                    self.authorize(app)
                     return self.send_json(app.birdnet_password())
                 if u.path in ("/api/config", "/api/ack"):
                     body = self.read_json()
-                    app.check_code(self.client_address[0], self.headers.get("X-Setup-Code") or "")
+                    self.authorize(app)
                     return self.send_json(app.configure(body) if u.path == "/api/config" else app.ack(body))
             raise ApiError(404, "not found")
         except ApiError as e:
@@ -1728,7 +1835,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(end - start + 1))
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cache-Control", "private, max-age=3600")
-        self.send_header("Access-Control-Allow-Origin", "*")
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
@@ -1754,6 +1860,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Wildlife Network Base local service")
     ap.add_argument("--config", default=os.environ.get("WNBASE_CONFIG", "/etc/wnbase/wnbase.ini"))
     ap.add_argument("--setup-code", action="store_true", help="print the setup code and exit")
+    ap.add_argument("--new-setup-code", action="store_true",
+                    help="replace the setup code with a new, longer one (the hotspot password changes too) and exit")
     ap.add_argument("--hotspot-env", action="store_true", help="print hotspot settings for hotspot.sh and exit")
     ap.add_argument("--hardware-id", action="store_true", help="print the hardware id and exit")
     args = ap.parse_args()
@@ -1761,12 +1869,17 @@ def main() -> None:
     if args.hardware_id:
         print(hardware_id())
         return
+    if args.new_setup_code:
+        code, _ = ensure_setup_code(cfg.setup_code_file, renew=True)
+        print(f"New setup code: {display_code(code)}  (hotspot password {hotspot_password(code)})")
+        print("Restart the Base (sudo reboot) so the hotspot and Bluetooth use it, then put it on the label and in BirdEcho.")
+        return
     if args.setup_code or args.hotspot_env:
         code, _ = ensure_setup_code(cfg.setup_code_file)
         if args.setup_code:
-            print(code)
+            print(display_code(code))
         else:
-            print("\t".join([cfg.hotspot_ifname, hotspot_ssid(cfg, hardware_id()), f"wn-{code}",
+            print("\t".join([cfg.hotspot_ifname, hotspot_ssid(cfg, hardware_id()), hotspot_password(code),
                              "1" if cfg.hotspot_force else "0"]))
         return
     app = App(cfg)

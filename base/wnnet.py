@@ -66,7 +66,7 @@ class Settings:
 
     def load_hotspot_secret(self) -> None:
         code, _ = wnbase.ensure_setup_code(self.cfg.setup_code_file)
-        self.ssid, self.psk = wnbase.hotspot_ssid(self.cfg, wnbase.hardware_id()), f"wn-{code}"
+        self.ssid, self.psk = wnbase.hotspot_ssid(self.cfg, wnbase.hardware_id()), wnbase.hotspot_password(code)
 
 
 # --- nmcli helpers (also used by wnbase.py for the setup page) ---------------------------------------------------

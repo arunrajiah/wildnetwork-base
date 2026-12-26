@@ -17,6 +17,7 @@ import bleproto  # noqa: E402
 import test_wnbase  # noqa: E402
 
 CODE = "ABCD2345"
+LAN_TOKEN_VECTOR = "c29d477774b02b87"
 
 
 class FakeBackend:
@@ -44,8 +45,8 @@ class FakeBackend:
 class Phone:
     """What BirdEcho does (src/lib/bleFrame.ts), in Python."""
 
-    def __init__(self, proto, device="/org/bluez/hci0/dev_AA", code=CODE, mtu=23):
-        self.proto, self.device, self.code, self.mtu = proto, device, code, mtu
+    def __init__(self, proto, device="/org/bluez/hci0/dev_AA", code=CODE, mtu=23, v=2):
+        self.proto, self.device, self.code, self.mtu, self.v = proto, device, code, mtu, v
         self.cid = secrets.token_hex(4)
         self.keys = None
 
@@ -69,8 +70,14 @@ class Phone:
         if "error" in hello:
             return hello
         mine = secrets.token_bytes(16)
-        keys = bleproto.session_keys(self.code, bytes.fromhex(hello["nonce"]), mine)
-        frames = self.send({"op": "auth", "nonce": mine.hex(), "mac": keys["phone"].hex()})
+        if self.v == 2:
+            assert hello["v"] >= 2 and hello["kdf"] == bleproto.KDF
+            key = bleproto.setup_key(self.code, hello["salt"])
+            keys = bleproto.session_keys_v2(key, bytes.fromhex(hello["nonce"]), mine)
+            frames = self.send({"op": "auth", "v": 2, "nonce": mine.hex(), "mac": keys["phone"].hex()})
+        else:   # BirdEcho before 0.5: no "v"
+            keys = bleproto.session_keys(self.code, bytes.fromhex(hello["nonce"]), mine)
+            frames = self.send({"op": "auth", "nonce": mine.hex(), "mac": keys["phone"].hex()})
         flags, _, _ = bleproto.join(frames)
         if flags & bleproto.FLAG_ENCRYPTED:
             self.keys = keys
@@ -113,6 +120,14 @@ class Framing(unittest.TestCase):
     def test_name(self):
         self.assertEqual(bleproto.ble_name("10000000abcd12ef"), "WLNW-12EF")
 
+    def test_setup_key_ignores_case_spaces_and_dashes(self):
+        a = bleproto.setup_key("abcd-efgh-jk23", "wlnw-base-1:x")
+        self.assertEqual(a, bleproto.setup_key("ABCDEFGHJK23", "wlnw-base-1:x"))
+        self.assertNotEqual(a, bleproto.setup_key("ABCDEFGHJK23", "wlnw-base-1:y"))   # salted per Base
+        # Fixed vector, so BirdEcho (tests/ble.test.ts) can check it works out the same key and token.
+        k = bleproto.setup_key("ABCD2345", "wlnw-base-1:10000000abcd1234")
+        self.assertEqual(bleproto.lan_token(k)[:16], LAN_TOKEN_VECTOR)
+
 
 class Protocol(unittest.TestCase):
     def test_sign_in_then_pickup(self):
@@ -135,6 +150,12 @@ class Protocol(unittest.TestCase):
             self.assertEqual(phone.ask({"op": op})["error"], "not signed in")
         self.assertEqual(phone.ask({"op": "ack", "cursor": {"d": 2}})["error"], "not signed in")
         self.assertEqual(backend.acked, [])
+
+    def test_older_phones_sign_in_the_version_1_way(self):
+        self.assertTrue(Phone(make(), v=1).sign_in()["ok"])
+        self.assertTrue(Phone(make(), v=2).sign_in()["ok"])
+        self.assertIn("update BirdEcho", Phone(make(legacy_auth=False), v=1).sign_in()["error"])
+        self.assertTrue(Phone(make(legacy_auth=False), v=2).sign_in()["ok"])
 
     def test_requests_before_hello_are_refused(self):
         phone = Phone(make())
@@ -234,7 +255,7 @@ class OverTheLocalApi(unittest.TestCase):
         batch = p.ask({"op": "fetch", "limit": 50})
         self.assertEqual([e["eventId"] for e in batch["events"]], ["birdnet-go:station1:77", "birdnet-go:station1:d4"])
         self.assertEqual(p.ask({"op": "ack", "cursor": batch["cursor"]})["advanced"], True)
-        st, res, _ = self.req("GET", "/api/detections")                   # Wi-Fi pickup sees nothing left
+        st, res, _ = self.req("GET", "/api/detections", code=self.app.setup_code)   # Wi-Fi pickup sees nothing left
         self.assertEqual((res["cursor"], res["events"]), (None, []))
 
     def test_same_batch_by_bluetooth_and_wifi_is_one_batch(self):
@@ -242,7 +263,7 @@ class OverTheLocalApi(unittest.TestCase):
         and acking once over Wi-Fi moves the shared cursor once. Wildlife Network keeps one copy per eventId."""
         p = self.phone()
         by_ble = p.ask({"op": "fetch", "limit": 50})
-        st, by_wifi, _ = self.req("GET", "/api/detections?limit=50")
+        st, by_wifi, _ = self.req("GET", "/api/detections?limit=50", code=self.app.setup_code)
         by_ble.pop("re")
         self.assertEqual(by_wifi, by_ble)
         st, ack, _ = self.req("POST", "/api/ack", {"cursor": by_wifi["cursor"]}, code=self.app.setup_code)

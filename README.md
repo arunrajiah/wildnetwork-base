@@ -40,8 +40,8 @@ Everything the Base needs is on the card, including BirdNET-Go (release 20260823
 Each Base has its own hotspot and setup code. The label on the device shows:
 
 - **Wi-Fi:** `Wildlife Network-XXXX` (the last 4 characters of the Raspberry Pi serial number)
-- **Password:** `wn-` followed by the setup code
-- **Setup code:** 8 letters and digits
+- **Password:** `wn-` followed by the setup code, dashes included (for example `wn-ABCD-EFGH-JKMN`)
+- **Setup code:** 12 letters and digits in three groups of 4 (Bases set up before version 0.5.0 have 8, without dashes, and keep them). Dashes, spaces and lower case do not matter when you type it.
 
 **With the Wildlife Network field app:** join the hotspot, open the app and follow the steps. The app reads `/api/info` and sends your location, key and connection details to `/api/config`.
 
@@ -107,10 +107,11 @@ If a step fails, nothing is lost: the same batch is offered again. Wildlife Netw
 A phone standing next to the Base (BirdEcho 0.21 or later) can do the same pickup over Bluetooth, without leaving its own Wi-Fi. The Base advertises as `WLNW-XXXX`, the same 4 characters as its hotspot and label. Bluetooth is only a second way in: `wn-ble.service` (`base/wnble.py`) passes each request to the Base's own `GET /api/detections` and `POST /api/ack`, so Wi-Fi and Bluetooth share one queue and a batch is never counted as collected twice. Detections and status only, never recordings.
 
 - **Sign-in:** the phone proves it knows the setup code (the one on the label and in `wildnetwork-setup.txt`) without sending it, and the Base proves it too. Phones that have not signed in get nothing except the advertised name. After 10 wrong codes in 10 minutes, sign-in is refused for 10 minutes for every phone; Wi-Fi pickup still works.
+- **Recorded sign-ins (from 0.5.0):** the proof is keyed with scrypt of the setup code (about 16 MB and a fraction of a second per try), salted with the Base's hardware id, so someone who records a sign-in over the air cannot quickly try every possible code. BirdEcho before 0.25 signs in the older way, which is weaker against a recording; the Base still accepts it while `[ble] legacy_auth = yes` (the default). Set `legacy_auth = no` once every phone that collects from this Base has the new BirdEcho.
 - **Privacy on the air:** everything after sign-in is encrypted with keys of that session, so another phone nearby cannot read it. There is no Bluetooth pairing.
 - **One phone at a time.** A second phone is told the Base is busy until the first one disconnects or has been idle for 2 minutes.
 - **Range and speed:** standard Bluetooth LE (the Pi's radio has no long range mode), so expect about 10 to 30 m through a box, less through walls. A batch of 200 detections is about 10 to 20 KB after compression.
-- **Settings:** `[ble]` in `/etc/wnbase/wnbase.ini`: `enabled`, `adv_interval_ms` (1000), `max_batch` (200), `auth_fail_limit`, `auth_fail_window_seconds`, `idle_seconds`. The protocol is described at the top of `base/bleproto.py`.
+- **Settings:** `[ble]` in `/etc/wnbase/wnbase.ini`: `enabled`, `adv_interval_ms` (1000), `max_batch` (200), `auth_fail_limit`, `auth_fail_window_seconds`, `idle_seconds`, `legacy_auth` (yes). The protocol is described at the top of `base/bleproto.py`.
 - Needs the packages `bluez`, `python3-dbus` and `python3-gi`. New images have them; a Base that updates itself installs them with its next update, and until then simply has no Bluetooth pickup.
 
 ## Automatic updates
@@ -119,8 +120,8 @@ A Base installs new versions of its own software by itself, so a Base out in the
 
 What it updates:
 
-- **The Base software** (wnbase, the files in `/opt/wnbase` and its systemd units) from the newest release of this repository on GitHub. Each release carries `wnbase-<version>.tar.gz` (the repository at that tag, made by `git archive` in `.github/workflows/image.yml`) and `wnbase-<version>.tar.gz.sha256`. The Base downloads both over HTTPS, checks the sha256, checks that `base/wnbase.py` inside says the same version as the release tag and that every Python file compiles, and installs it with that release's own `base/provision.sh --update` (files and units, plus the security-update package below when it is missing; no configs, nothing restarted). Pre-releases and drafts are never taken, and a version is never downgraded. Releases before 0.3.0 have no update file: a Base on 0.2.x needs one last manual update (run `install.sh` again, or flash 0.3.0), after which it updates itself.
-- **wdx-agent** from `<site>/agent/` (`VERSION`, then `wdx_agent.py`; `<site>` is the Wildlife Network address in `/etc/wdx-agent.ini`). The `VERSION = "..."` inside the downloaded file must match, it must be wdx-agent and it must compile.
+- **The Base software** (wnbase, the files in `/opt/wnbase` and its systemd units) from the newest release of this repository on GitHub. The Base only takes files under `https://github.com/arunrajiah/wildnetwork-base/releases/download/<tag>/`. Each release carries `wnbase-<version>.tar.gz` (the repository at that tag, made by `git archive` in `.github/workflows/image.yml`) and `wnbase-<version>.tar.gz.sha256`. The Base downloads both over HTTPS, checks the sha256, checks that `base/wnbase.py` inside says the same version as the release tag and that every Python file compiles, and installs it with that release's own `base/provision.sh --update` (files and units, plus the security-update package below when it is missing; no configs, nothing restarted). Pre-releases and drafts are never taken, and a version is never downgraded. Releases before 0.3.0 have no update file: a Base on 0.2.x needs one last manual update (run `install.sh` again, or flash 0.3.0), after which it updates itself.
+- **wdx-agent** from `https://wlnw.org/agent/` (`VERSION`, then `wdx_agent.py`). This address is fixed in `wnupdate.py`: the `endpoint` in `/etc/wdx-agent.ini` only says where detections go, never where code comes from (from 0.5.0; before, updates followed `endpoint`). The `VERSION = "..."` inside the downloaded file must match, it must be wdx-agent and it must compile. When the site publishes `wdx_agent.py.sha256`, the download must match it too.
 - **Not** BirdNET-Go: it stays at the release pinned in `image/VERSIONS`, whose database layout wdx-agent is tested against.
 
 **Operating system security updates** (from 0.3.1). Debian's `unattended-upgrades` checks once a day (the standard `apt-daily` timers) and installs **Debian security updates only** (`apt/52wnbase-unattended-upgrades` clears every other origin): no feature updates, no Raspberry Pi kernel or firmware changes, no Docker images. When an update needs a restart (for example of the C library), the Base restarts at 05:30. Installs run in small steps, so a power cut in the middle leaves a working system. `provision.sh` installs the package in every mode, so a Base that updates itself to 0.3.1 gets it at its next update (when apt is busy or offline, the next update tries again). To turn it off: `sudo rm /etc/apt/apt.conf.d/20wnbase-auto-upgrades` (a later Base update puts it back).
@@ -141,13 +142,18 @@ The last result is kept in `/var/lib/wnbase/update.json` and shown in `/api/info
 
 - The hotspot password and the setup code are different on every Base and are made on the device the first time it starts (`/etc/wnbase/setup-code`, readable by root only).
 - They are also written to `wildnetwork-setup.txt` on the boot partition, by the first boot of the image and by every run of `install.sh` on a stock Raspberry Pi, so a Base whose label is lost can still be set up. Anyone who can take the SD card out can read that file (and the whole card), so keep the Base closed and the card inside. Delete the file if you prefer: it is not needed to run the Base, and `install.sh` writes it again when run again. The install log `/var/log/wnbase-install.log` holds the same details and is readable by the Base's user and root.
-- Changing settings and acknowledging a pickup need the setup code. Wrong codes are rate limited per address.
+- Changing settings and acknowledging a pickup need the setup code, or the token BirdEcho works out from it (see [Local API](#local-api)). Wrong codes are rate limited per address and for all addresses together.
+- On your home network, the exact location, pickup (`/api/detections`) and recordings (`/clips/`) need the setup code or the token too; without them `/api/info` gives the location rounded to about 1 km. On the Base's own hotspot they need nothing more, because joining it already takes the setup code. Health (`/api/status`) and the list of recent detections (`/api/recent`) stay open on the home network.
+- The local API allows no other web site to call it (no CORS) and answers only to the Base's address or a local name (`<name>.local`, `.lan`, `.home`, `.home.arpa`, a name without a dot), so a web page you visit cannot read or change the Base through your browser.
+- The Base never writes the setup code to its log.
+- Longer setup codes (from 0.5.0): new Bases get 12 characters (about 59 bits), so the hotspot password cannot be guessed from a recorded Wi-Fi handshake in any useful time. A Base set up earlier keeps its 8 character code, because it is on the label. To give it a new, longer one: `sudo python3 /opt/wnbase/wnbase.py --new-setup-code`, then `sudo reboot`, write the new code on the label and enter it in BirdEcho (Base page). The hotspot password changes with it.
 - The Wildlife Network API key never leaves the Base through this API: it is written to `/etc/wdx-agent.ini` and is not returned by any endpoint or written to the log.
 - Health reports (see [Health reports](#health-reports)) carry no audio, no detections and no location.
 - `wildnetwork-wifi.txt` on the boot partition is read once at boot and deleted; the password is not kept on the card.
-- Automatic updates come only over HTTPS from this repository's GitHub releases (checked against the sha256 published with the release) and from `<site>/agent/`. The sha256 guards against a broken or cut-off download; it comes from the same release, so it does not protect against someone who controls the GitHub repository. Switch updates off in Setup if you prefer to update by hand.
+- Automatic updates come only over HTTPS, with certificate checks, from this repository's GitHub releases (checked against the sha256 published with the release) and from `https://wlnw.org/agent/`. Both addresses are fixed in `wnupdate.py`; no setting can change them, and redirects are followed only to GitHub's own download hosts. The sha256 guards against a broken or cut-off download; it comes from the same release, so it does not protect against someone who controls the GitHub repository or wlnw.org. Switch updates off in Setup if you prefer to update by hand.
 - Coordinates in uploaded events are rounded on the device (`roundCoords`, default 2 decimals, about 1 km).
-- Reading endpoints need no code: anyone who knows the hotspot password can see the dashboard. Keep the label out of sight on public sites.
+- Anyone who knows the hotspot password can see everything on the dashboard. Keep the label out of sight on public sites.
+- **Firewall (optional).** `base/firewall.nft` (installed as `/opt/wnbase/firewall.nft`) lets in only SSH, the dashboard (80), BirdNET-Go (8080), mDNS and what the hotspot needs, and leaves Docker and the hotspot's own rules alone. It is off by default. To turn it on: `sudo apt install nftables`, `sudo cp /opt/wnbase/firewall.nft /etc/nftables.conf`, `sudo systemctl enable --now nftables`. To turn it off: `sudo nft delete table inet wnbase` and `sudo systemctl disable nftables`.
 - **BirdNET-Go's page on port 8080** uses BirdNET-Go's own login (`security.basicauth`), switched on by `base/bngauth.py` at install and first boot with a random password in `/etc/wnbase/birdnet-go-password` (root only). The dashboard shows it after the setup code (**Show BirdNET-Go password** in Setup, or `POST /api/birdnet-go-password` with `X-Setup-Code`). A password you set in BirdNET-Go yourself is kept.
 
   What stays open on the network (no login), as BirdNET-Go 20260823 decides: its dashboard pages, `GET /api/v2/detections`, `/api/v2/detections/recent`, `/api/v2/detections/<id>` and the other read-only views (species, statistics, clips, spectrograms), so apps that read detections, such as BirdEcho, work as before at `http://<base>:8080`.
@@ -260,11 +266,18 @@ Every 15 minutes (first one a minute after start) wnbase sends `POST <site>/api/
 
 ### Local API
 
-All responses are JSON. GET endpoints allow any origin (CORS). POST endpoints need the header `X-Setup-Code`.
+All responses are JSON. There is no CORS: only the dashboard served by the Base itself and apps (which need no CORS) can call it. Requests whose `Host` is not an IP address or a local name are refused with `421`.
+
+**Sign-in.** POST endpoints, and on the home network `GET /api/detections`, `GET /clips/...` and the exact location, need one of:
+
+- `Authorization: Bearer <token>` (BirdEcho 0.25 and later). The token is worked out from the setup code and never sent by the Base: `key = scrypt(setup code without dashes, upper case; salt = auth.salt; N = 16384, r = 8, p = 1; 32 bytes)`, `token = hex(HMAC-SHA256(key, "wlnw-lan-token-1"))`. `auth` in `/api/info` gives the salt (`wlnw-base-1:<hardware id>`) and the scrypt cost. The same key signs [Bluetooth](#over-bluetooth) sessions.
+- `X-Setup-Code: <setup code>` (the dashboard, and BirdEcho before 0.25). It goes over the network as it is, so the app uses the token instead.
+
+A request that arrives on the Base's own hotspot (at `10.42.0.1`) may read without either, because joining the hotspot takes the setup code. Missing credentials give `401`, wrong ones `403`, too many wrong ones (10 per address or 30 from all addresses in 10 minutes) `429`.
 
 #### GET /api/info
 
-No code needed.
+No code needed. Without the setup code or token, from the home network, `latitude` and `longitude` are rounded to 2 decimals (about 1 km) and `"locationRounded": true` is added.
 
 ```json
 {"hardwareId": "10000000abcd1234", "model": "wildnetwork-base", "hostname": "wnbase",
@@ -277,7 +290,8 @@ No code needed.
  "update": {"auto": true, "current": {"wnbase": "0.3.0", "wdx-agent": "0.4.6"}, "latest": {"wnbase": "0.3.0", "wdx-agent": "0.4.6"},
             "lastCheck": "2026-11-21T02:14:09Z", "lastResult": "up to date"},
  "alerts": {"paused": true, "pausedUntil": "2026-11-28T10:00:00Z", "forever": false, "sent": true},
- "ble": {"enabled": true, "name": "WLNW-1234"}}
+ "ble": {"enabled": true, "name": "WLNW-1234"},
+ "auth": {"token": 1, "salt": "wlnw-base-1:10000000abcd1234", "kdf": {"alg": "scrypt", "n": 16384, "r": 8, "p": 1}}}
 ```
 
 `configured` is true once the location is set. `registration` is `registered`, `waiting-for-setup` (no name or location yet), `waiting-for-internet`, or `error: <reason>` (for example too many new devices from one network in a day; it retries every hour). The key itself is never returned. `deploymentId` is the id Wildlife Network files this Base's detections under (wdx-agent's `system` and station id), so an app can ask for them with `GET <site>/api/v1/events?deployment=<deploymentId>` when it cannot reach the Base. `test` is true for a test station (see `POST /api/config`). `uplink` is the active connection that carries traffic out (`type` `wifi`, `4g` or `ethernet`, the NetworkManager `profile`, and the `ssid` for Wi-Fi), or null while the Base only runs its hotspot. `microphone.found` is `false` when BirdNET-Go has no active audio source (newest of its log lines "starting without active audio sources" and "capture started"), when `arecord -l` lists no capture device, or when the configured `device` names a card that cannot record; `null` when none of that can be checked. `problem` says which. Checked at most once a minute. `timezone` is the Base's time zone now; `timezoneSource` is `location` (looked up from the coordinates), `setting` (chosen in Setup, `wnbase.ini` or `wildnetwork-timezone.txt`; `timezoneSetting` holds it, else null) or `system` (neither applies yet, for example before setup); `birdnetGoTimezone` is the `TZ` in BirdNET-Go's service, or null without BirdNET-Go. `update` is about [automatic updates](#automatic-updates): `auto` is the switch, `current` the versions running, `latest` the newest found at the last check (null before the first), `lastCheck` when it last ran and `lastResult` what happened: `up to date`, `updated wnbase 0.2.2 -> 0.3.0`, `updated wdx-agent 0.4.6 -> 0.4.7`, `rolled back: ...`, `skipped: ...` (switched off, or no internet) or `error: ...` (nothing was changed). `alerts` is what was last chosen for alert emails (see `alertsPausedUntil` under `POST /api/config`): `paused`, `pausedUntil` (UTC, null when not paused or the pause is over), `forever` (paused until turned back on) and `sent` (false while the change still waits to reach Wildlife Network). `ble` is [Bluetooth pickup](#over-bluetooth): `enabled` is `[ble] enabled` in `wnbase.ini`, `name` the name the Base advertises.
@@ -286,7 +300,7 @@ No code needed.
 
 #### POST /api/config
 
-Header `X-Setup-Code`. Every field is optional; only the fields sent are changed.
+Setup code or token. Every field is optional; only the fields sent are changed.
 
 ```json
 {"name": "Hill top", "latitude": 51.5, "longitude": -0.12, "roundCoords": 2,
@@ -327,7 +341,7 @@ Device health in the WDX `device-status` format from wdx-agent, plus `lastUpload
 
 #### GET /api/detections?limit=N
 
-Up to N (default and maximum 500) WDX events not yet uploaded, and the cursor to acknowledge them with:
+On the hotspot, or with the setup code or token. Up to N (default and maximum 500) WDX events not yet uploaded, and the cursor to acknowledge them with:
 
 ```json
 {"cursor": {"d": 4}, "events": [{"wdx": "0.1", "eventId": "birdnet-go:station1:d4", "...": "..."}]}
@@ -337,11 +351,11 @@ Up to N (default and maximum 500) WDX events not yet uploaded, and the cursor to
 
 #### POST /api/birdnet-go-password
 
-Header `X-Setup-Code`. Returns the password of BirdNET-Go's settings page made by this Base, `{"password": "...", "url": ":8080"}`, or `404` when BirdNET-Go has a password set by its owner instead.
+Setup code or token. Returns the password of BirdNET-Go's settings page made by this Base, `{"password": "...", "url": ":8080"}`, or `404` when BirdNET-Go has a password set by its owner instead.
 
 #### POST /api/ack
 
-Header `X-Setup-Code`. Body `{"cursor": <cursor from the last /api/detections response>}`. Response `{"ok": true, "advanced": true}`. Any other cursor is refused with `409`.
+Setup code or token. Body `{"cursor": <cursor from the last /api/detections response>}`. Response `{"ok": true, "advanced": true}`. Any other cursor is refused with `409`.
 
 #### GET /api/recent?hours=24
 
@@ -354,7 +368,7 @@ Detections from the BirdNET-Go database for the dashboard, newest first, at most
 
 #### GET /clips/&lt;name&gt;
 
-The audio clip with that file name from the BirdNET-Go clips folder. Only plain file names are accepted; anything with a path is refused. Supports `Range` requests.
+On the hotspot, or with the setup code or token (the dashboard asks for the setup code before it plays a recording from the home network). The audio clip with that file name from the BirdNET-Go clips folder. Only plain file names are accepted; anything with a path is refused. Supports `Range` requests.
 
 #### GET /
 
