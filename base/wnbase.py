@@ -57,7 +57,7 @@ except ImportError:
     wnupdate = None
 import bleproto  # noqa: E402  bleproto.py next to this file: the setup key (scrypt) and the Wi-Fi API token
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # no I, L, O, 0 or 1
 CODE_LENGTH = 12       # new codes, shown in groups of 4 (ABCD-EFGH-JKMN): about 59 bits
 CODE_LENGTHS = (8, 12)  # 8: Bases set up before 0.5.0 keep the code on their label
