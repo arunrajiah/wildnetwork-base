@@ -22,7 +22,8 @@ How it works (version 1):
     HMAC tag, which is also the checksum of the whole message. Only the Python standard library is used.
   - Pickup is the Wi-Fi pickup: "fetch" is GET /api/detections and "ack" is POST /api/ack on the Base's own local
     API, so both transports share one cursor and the same "picked up" state. Detections only, never audio. A
-    "phone" field in fetch and ack is passed on, giving that phone its own place in the queue.
+    "phone" field in fetch and ack is passed on, giving that phone its own place in the queue. "key" is
+    POST /api/device-key: the Base's Wildlife Network key, so a second phone can upload what it collects.
 """
 
 import hashlib
@@ -177,7 +178,7 @@ class Session:
 class Protocol:
     """Turns requests into frames. One signed-in phone at a time; other phones get "busy" until it is done.
 
-    backend: info(), status(), detections(limit), ack(cursor), each returning a dict or raising BackendError.
+    backend: info(), status(), detections(limit, phone), ack(cursor, phone), device_key(), each returning a dict or raising BackendError.
     code: returns the current setup code (read when needed, so a new code on the Base applies at once).
     """
 
@@ -295,6 +296,8 @@ class Protocol:
                 limit = req.get("limit") if isinstance(req.get("limit"), int) else self.max_batch
                 phone = req.get("phone") if isinstance(req.get("phone"), str) else None
                 body = self.backend.detections(max(1, min(self.max_batch, limit)), phone)
+            elif op == "key":
+                body = self.backend.device_key()
             elif op == "ack":
                 if req.get("cursor") is None:
                     raise BackendError(400, "cursor is required")
@@ -344,6 +347,9 @@ class LocalApi:
 
     def detections(self, limit: int, phone: str | None = None) -> dict:
         return self.call("GET", f"/api/detections?limit={limit}" + (f"&phone={quote(phone)}" if phone else ""))
+
+    def device_key(self) -> dict:
+        return self.call("POST", "/api/device-key", {})
 
     def ack(self, cursor, phone: str | None = None) -> dict:
         return self.call("POST", "/api/ack", {"cursor": cursor, **({"phone": phone} if phone else {})})

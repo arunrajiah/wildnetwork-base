@@ -35,6 +35,9 @@ class FakeBackend:
     def detections(self, limit, phone=None):
         return self.batches[min(len(self.acked), len(self.batches) - 1)]
 
+    def device_key(self):
+        return {"deviceId": "dev-1", "apiKey": "wn_k"}
+
     def ack(self, cursor, phone=None):
         if cursor != self.batches[len(self.acked)]["cursor"]:
             raise bleproto.BackendError(409, "cursor does not match the last /api/detections response")
@@ -140,6 +143,12 @@ class Protocol(unittest.TestCase):
         self.assertEqual(phone.ask({"op": "ack", "cursor": batch["cursor"]})["advanced"], True)
         self.assertEqual(phone.ask({"op": "fetch"})["cursor"], None)
         self.assertEqual(backend.acked, [{"d": 2}])
+
+    def test_signed_in_phone_gets_the_device_key(self):
+        phone = Phone(make(FakeBackend()))
+        self.assertIn("error", phone.ask({"op": "key"}))
+        self.assertTrue(phone.sign_in()["ok"])
+        self.assertEqual(phone.ask({"op": "key"}), {"re": "key", "deviceId": "dev-1", "apiKey": "wn_k"})
 
     def test_wrong_code_is_refused_and_gets_nothing(self):
         backend = FakeBackend()

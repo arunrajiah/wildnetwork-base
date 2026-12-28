@@ -233,6 +233,15 @@ class Server(unittest.TestCase):
         st, res, _ = self.req("GET", "/api/detections?phone=phone-eeee5555", code=self.app.setup_code)
         self.assertEqual([e["eventId"] for e in res["events"]], ["birdnet-go:station1:d4"])
 
+    def test_device_key_needs_the_code_or_token(self):
+        self.assertEqual(self.req("POST", "/api/device-key", {})[0], 401)
+        self.assertEqual(self.req("POST", "/api/device-key", {}, code="WRONGWRONG")[0], 403)
+        st, res, _ = self.req("POST", "/api/device-key", {}, code=self.app.setup_code)
+        self.assertEqual((st, res), (404, {"error": "this Base is not registered with Wildlife Network yet"}))
+        Path(self.ini).write_text(Path(self.ini).read_text() + "device_id = dev-1\n")
+        st, res, _ = self.req("POST", "/api/device-key", {}, token=self.app.token())
+        self.assertEqual((st, res), (200, {"deviceId": "dev-1", "apiKey": "wn_secret_key"}))
+
     def test_bad_phone_id(self):
         self.assertEqual(self.req("GET", "/api/detections?phone=x", code=self.app.setup_code)[0], 400)
         self.assertEqual(self.req("POST", "/api/ack", {"cursor": 1, "phone": "../etc"}, code=self.app.setup_code)[0], 400)
