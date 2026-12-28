@@ -21,7 +21,8 @@ How it works (version 1):
   - After sign-in each message is encrypted with an HMAC-SHA256 keystream (counter mode) and ends with a 16 byte
     HMAC tag, which is also the checksum of the whole message. Only the Python standard library is used.
   - Pickup is the Wi-Fi pickup: "fetch" is GET /api/detections and "ack" is POST /api/ack on the Base's own local
-    API, so both transports share one cursor and the same "picked up" state. Detections only, never audio.
+    API, so both transports share one cursor and the same "picked up" state. Detections only, never audio. A
+    "phone" field in fetch and ack is passed on, giving that phone its own place in the queue.
 """
 
 import hashlib
@@ -32,6 +33,7 @@ import struct
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 import zlib
 
 VERSION = 2
@@ -291,11 +293,12 @@ class Protocol:
                 body = self.backend.status()
             elif op == "fetch":
                 limit = req.get("limit") if isinstance(req.get("limit"), int) else self.max_batch
-                body = self.backend.detections(max(1, min(self.max_batch, limit)))
+                phone = req.get("phone") if isinstance(req.get("phone"), str) else None
+                body = self.backend.detections(max(1, min(self.max_batch, limit)), phone)
             elif op == "ack":
                 if req.get("cursor") is None:
                     raise BackendError(400, "cursor is required")
-                body = self.backend.ack(req["cursor"])
+                body = self.backend.ack(req["cursor"], req.get("phone") if isinstance(req.get("phone"), str) else None)
             else:
                 raise BackendError(404, f"unknown request {op[:20]}")
         except BackendError as e:
@@ -339,8 +342,8 @@ class LocalApi:
     def status(self) -> dict:
         return self.call("GET", "/api/status")
 
-    def detections(self, limit: int) -> dict:
-        return self.call("GET", f"/api/detections?limit={limit}")
+    def detections(self, limit: int, phone: str | None = None) -> dict:
+        return self.call("GET", f"/api/detections?limit={limit}" + (f"&phone={quote(phone)}" if phone else ""))
 
-    def ack(self, cursor) -> dict:
-        return self.call("POST", "/api/ack", {"cursor": cursor})
+    def ack(self, cursor, phone: str | None = None) -> dict:
+        return self.call("POST", "/api/ack", {"cursor": cursor, **({"phone": phone} if phone else {})})

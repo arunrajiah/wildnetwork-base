@@ -87,7 +87,7 @@ class Server(unittest.TestCase):
         Path(self.yaml).write_bytes(SAMPLE_YAML.encode())
         os.chmod(self.yaml, 0o640)
         cfg = wnbase.Config(None, agent_config=self.ini, agent_module=AGENT,
-                            setup_code_file=f"{self.tmp}/wnbase/setup-code")
+                            setup_code_file=f"{self.tmp}/wnbase/setup-code", state_dir=f"{self.tmp}/state")
         self.app = wnbase.App(cfg, runner=self.fake_run)
         self.srv = wnbase.make_server(self.app, "127.0.0.1", 0)
         self.port = self.srv.server_address[1]
@@ -204,6 +204,38 @@ class Server(unittest.TestCase):
         self.assertEqual((st, ack), (200, {"ok": True, "advanced": True}))
         st, res, _ = self.req("GET", "/api/detections", code=self.app.setup_code)
         self.assertEqual((res["cursor"], res["events"]), (None, []))
+
+    def test_each_phone_gets_every_detection(self):
+        code = self.app.setup_code
+        ids = ["birdnet-go:station1:77", "birdnet-go:station1:d4"]
+        st, a, _ = self.req("GET", "/api/detections?phone=phone-aaaa1111", code=code)
+        self.assertEqual((st, [e["eventId"] for e in a["events"]]), (200, ids))
+        st, ack, _ = self.req("POST", "/api/ack", {"cursor": a["cursor"], "phone": "phone-aaaa1111"}, code=code)
+        self.assertEqual((st, ack["advanced"]), (200, True))
+        # The first phone is done, and the shared queue (uploader, older BirdEcho) moved past the batch too ...
+        self.assertEqual(self.req("GET", "/api/detections?phone=phone-aaaa1111", code=code)[1]["cursor"], None)
+        self.assertEqual(self.req("GET", "/api/detections", code=code)[1]["cursor"], None)
+        # ... but a second phone still gets both detections, and acknowledges them without moving anything back.
+        st, b, _ = self.req("GET", "/api/detections?phone=phone-bbbb2222", code=code)
+        self.assertEqual([e["eventId"] for e in b["events"]], ids)
+        st, ack, _ = self.req("POST", "/api/ack", {"cursor": b["cursor"], "phone": "phone-bbbb2222"}, code=code)
+        self.assertEqual((st, ack["advanced"]), (200, False))
+        self.assertEqual(self.req("GET", "/api/detections?phone=phone-bbbb2222", code=code)[1]["cursor"], None)
+        # A cursor served to one phone cannot be acknowledged by another.
+        st, c, _ = self.req("GET", "/api/detections?phone=phone-cccc3333", code=code)
+        self.assertEqual(self.req("POST", "/api/ack", {"cursor": c["cursor"], "phone": "phone-dddd4444"}, code=code)[0], 409)
+
+    def test_new_phone_starts_a_week_back(self):
+        con = sqlite3.connect(f"{self.tmp}/data/birdnet.db")
+        con.execute("UPDATE detections SET detected_at = ? WHERE id = 1", (int(time.time()) - 8 * 86400,))
+        con.commit()
+        con.close()
+        st, res, _ = self.req("GET", "/api/detections?phone=phone-eeee5555", code=self.app.setup_code)
+        self.assertEqual([e["eventId"] for e in res["events"]], ["birdnet-go:station1:d4"])
+
+    def test_bad_phone_id(self):
+        self.assertEqual(self.req("GET", "/api/detections?phone=x", code=self.app.setup_code)[0], 400)
+        self.assertEqual(self.req("POST", "/api/ack", {"cursor": 1, "phone": "../etc"}, code=self.app.setup_code)[0], 400)
 
     def test_limit_moves_cursor_only_past_returned_events(self):
         st, res, _ = self.req("GET", "/api/detections?limit=1", code=self.app.setup_code)
