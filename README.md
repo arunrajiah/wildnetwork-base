@@ -355,6 +355,10 @@ On the hotspot, or with the setup code or token. Up to N (default and maximum 50
 
 Setup code or token. Returns the password of BirdNET-Go's settings page made by this Base, `{"password": "...", "url": ":8080"}`, or `404` when BirdNET-Go has a password set by its owner instead.
 
+#### POST /api/device-key
+
+Setup code or token (from 0.5.1; the hotspot alone is not enough). Returns `{"deviceId": "...", "apiKey": "..."}`, the Base's own Wildlife Network key, so a second phone that knows the setup code can upload what it collects (Bluetooth: `{"op": "key"}`). `404` while the Base is not registered. Anyone with the setup code can already change every setting; a leaked key lets someone send detections as this station until it is replaced, so give the setup code only to people you trust.
+
 #### POST /api/ack
 
 Setup code or token. Body `{"cursor": <cursor from the last /api/detections response>, "phone": "ID"}` (`phone` as in that request, or left out). Response `{"ok": true, "advanced": true}`. Any other cursor is refused with `409`.

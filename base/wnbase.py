@@ -1524,6 +1524,15 @@ class App:
             + ("" if advanced else " (uploader was already past it)"))
         return {"ok": True, "advanced": advanced}
 
+    def device_key(self) -> dict:
+        """The Base's Wildlife Network key, for another phone that holds the setup code, so it can carry detections
+        out too. Only ever answered to the setup code or the token, never on the hotspot alone; never logged."""
+        s = self.settings()
+        if not s.api_key or not s.device_id:
+            raise ApiError(404, "this Base is not registered with Wildlife Network yet")
+        log("device key handed to a phone that knows the setup code")
+        return {"deviceId": s.device_id, "apiKey": s.api_key}
+
     def recent(self, hours: int) -> dict:
         s = self.settings()
         path = self.db_path(s)
@@ -1881,6 +1890,9 @@ class Handler(BaseHTTPRequestHandler):
                 if u.path == "/api/birdnet-go-password":
                     self.authorize(app)
                     return self.send_json(app.birdnet_password())
+                if u.path == "/api/device-key":
+                    self.authorize(app)
+                    return self.send_json(app.device_key())
                 if u.path in ("/api/config", "/api/ack"):
                     body = self.read_json()
                     self.authorize(app)
