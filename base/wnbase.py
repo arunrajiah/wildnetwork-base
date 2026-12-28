@@ -69,6 +69,11 @@ HOTSPOT_ADDR = "10.42.0.1"   # the Base's own address on its hotspot (NetworkMan
 # is refused. IP addresses and names without a dot are always allowed.
 LOCAL_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".localhost")
 MAX_BODY = 64 * 1024
+PHONE_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")   # BirdEcho's own id for this phone, sent with pickups
+NEW_PHONE_DAYS = 7     # a phone collecting for the first time starts with this many days back
+PHONE_FORGET_DAYS = 365   # pickup positions of phones not seen for this long are dropped
+MAX_PHONES = 50
+PICKUP_READS = 50      # batches read at most per /api/detections answer while they hold nothing to hand out
 RECENT_MAX = 200
 REGISTER_EVERY = 300        # seconds between registration checks
 REGISTER_MAX_BACKOFF = 3600
@@ -335,6 +340,14 @@ def http_post_json(url: str, body, timeout: int = 30, token: str | None = None) 
     return status, data if isinstance(data, dict) else {}
 
 
+def event_epoch(ev: dict) -> float | None:
+    try:
+        t = datetime.fromisoformat(str(ev.get("eventStart", "")).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).timestamp()
+
+
 def canon(cursor) -> str:
     return json.dumps(cursor, sort_keys=True, separators=(",", ":"))
 
@@ -410,7 +423,7 @@ class App:
         self.salt = bleproto.kdf_salt(self.hw)
         self._token: str | None = None
         self.lock = threading.Lock()
-        self.served_cursor: str | None = None
+        self.served: dict[str, str] = {}   # last cursor handed out, per phone id ("" = the shared queue)
         self.fails: dict[str, deque] = defaultdict(deque)
         self.fails_all: deque = deque()
         self._bng: tuple[float, str | None] | None = None
@@ -1402,37 +1415,103 @@ class App:
         st["network"] = self.network()
         return st
 
-    def detections(self, limit: int) -> dict:
-        s = self.settings()
+    def phones_path(self) -> str:
+        return os.path.join(self.cfg.state_dir, "pickup-phones.json")
+
+    def load_phones(self) -> dict:
         try:
-            batch = self.agent.pending_batch(s)
+            d = json.loads(Path(self.phones_path()).read_text())
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_phones(self, phones: dict) -> None:
+        cut = time.time() - PHONE_FORGET_DAYS * 86400
+        keep = {k: v for k, v in phones.items() if isinstance(v, dict) and v.get("seen", 0) >= cut}
+        keep = dict(sorted(keep.items(), key=lambda kv: -kv[1].get("seen", 0))[:MAX_PHONES])
+        os.makedirs(self.cfg.state_dir, exist_ok=True)
+        tmp = self.phones_path() + ".tmp"
+        Path(tmp).write_text(json.dumps(keep))
+        os.replace(tmp, self.phones_path())
+
+    @staticmethod
+    def phone_id(value) -> str | None:
+        if value is None or value == "":
+            return None
+        if not isinstance(value, str) or not PHONE_ID.match(value):
+            raise ApiError(400, "phone must be 8 to 64 letters, digits, - or _")
+        return value
+
+    def detections(self, limit: int, phone: str | None = None) -> dict:
+        """The next batch of WDX events for a pickup. Without `phone` all phones share one queue (BirdEcho before
+        0.27). With it each phone has its own position, so every phone that collects gets every detection; a phone
+        seen for the first time starts NEW_PHONE_DAYS back."""
+        s = self.settings()
+        since = None
+        if phone is None:
+            start = self.agent.load_state(s).get(self.agent.state_key(s))
+        else:
+            with self.lock:
+                rec = self.load_phones().get(phone)
+            if rec is None:
+                rec = {"cursor": None, "since": int(time.time()) - NEW_PHONE_DAYS * 86400}
+            start, since = rec.get("cursor"), rec.get("since")
+        # Same filter as the uploader: detections at or before start_after were already shared from a phone (BirdEcho)
+        # and are skipped, but still move the cursor. Older wdx-agent versions have no start_after.
+        after_start = getattr(self.agent, "after_start", None)
+        events, cursor, pos = [], None, start
+        try:
+            for _ in range(PICKUP_READS if phone is not None else 1):
+                batch = (self.agent.pending_batch(s) if phone is None
+                         else list(self.agent.SOURCES[s.source](s, pos)))
+                if not batch:
+                    break
+                full = False
+                for c, e in batch:
+                    if e is not None and after_start is not None and not after_start(s, e):
+                        e = None
+                    if e is not None and since is not None and event_epoch(e) is not None and event_epoch(e) < since:
+                        e = None
+                    if e is not None:
+                        if len(events) >= limit:
+                            full = True
+                            break
+                        events.append(e)
+                    cursor = c
+                if full or events:
+                    break
+                pos = cursor
         except SystemExit as e:
             raise ApiError(503, str(e))
         except sqlite3.Error as e:
             raise ApiError(503, f"database: {e}")
-        # Same filter as the uploader: detections at or before start_after were already shared from a phone (BirdEcho)
-        # and are skipped, but still move the cursor. Older wdx-agent versions have no start_after.
-        after_start = getattr(self.agent, "after_start", None)
-        events, cursor = [], None
-        for c, e in batch:
-            if e is not None and after_start is not None and not after_start(s, e):
-                e = None
-            if e is not None:
-                if len(events) >= limit:
-                    break
-                events.append(e)
-            cursor = c
         with self.lock:
-            self.served_cursor = canon(cursor) if cursor is not None else None
+            key = phone or ""
+            if cursor is None:
+                self.served.pop(key, None)
+            else:
+                self.served[key] = canon(cursor)
+            if phone is not None:
+                phones = self.load_phones()
+                if phone not in phones:
+                    phones[phone] = {"cursor": start, "since": since}
+                phones[phone]["seen"] = int(time.time())
+                self.save_phones(phones)
         return {"cursor": cursor, "events": events}
 
     def ack(self, body: dict) -> dict:
         if "cursor" not in body or body["cursor"] is None:
             raise ApiError(400, "cursor is required")
         cursor = body["cursor"]
+        phone = self.phone_id(body.get("phone"))
         with self.lock:
-            if self.served_cursor is None or canon(cursor) != self.served_cursor:
+            if canon(cursor) != self.served.get(phone or ""):
                 raise ApiError(409, "cursor does not match the last /api/detections response")
+            if phone is not None:
+                phones = self.load_phones()
+                rec = phones.setdefault(phone, {"since": None})
+                rec["cursor"], rec["seen"] = cursor, int(time.time())
+                self.save_phones(phones)
             s = self.settings()
             current = self.agent.load_state(s).get(self.agent.state_key(s))
             a, b = cursor_rank(current), cursor_rank(cursor)
@@ -1440,8 +1519,9 @@ class App:
             advanced = not (a and b and a[0] == b[0] and a[1] >= b[1])
             if advanced:
                 self.agent.save_cursor(s, cursor)
-            self.served_cursor = None
-        log(f"pickup acknowledged up to {canon(cursor)}" + ("" if advanced else " (uploader was already past it)"))
+            self.served.pop(phone or "", None)
+        log(f"pickup acknowledged up to {canon(cursor)}" + (" for one phone" if phone else "")
+            + ("" if advanced else " (uploader was already past it)"))
         return {"ok": True, "advanced": advanced}
 
     def recent(self, hours: int) -> dict:
@@ -1794,7 +1874,8 @@ class Handler(BaseHTTPRequestHandler):
                     if not self.trusted(app):
                         raise ApiError(401, "setup code needed (or join the Base's own Wi-Fi)")
                     if u.path == "/api/detections":
-                        return self.send_json(app.detections(self.int_param(q, "limit", 500, 1, 500)))
+                        return self.send_json(app.detections(self.int_param(q, "limit", 500, 1, 500),
+                                                             app.phone_id((q.get("phone") or [None])[0])))
                     return self.send_clip(app.clip_path(u.path[len("/clips/"):]))
             elif method == "POST":
                 if u.path == "/api/birdnet-go-password":

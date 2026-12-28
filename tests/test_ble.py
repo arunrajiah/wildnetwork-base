@@ -32,10 +32,10 @@ class FakeBackend:
     def status(self):
         return {"queue": {"pending": 2}}
 
-    def detections(self, limit):
+    def detections(self, limit, phone=None):
         return self.batches[min(len(self.acked), len(self.batches) - 1)]
 
-    def ack(self, cursor):
+    def ack(self, cursor, phone=None):
         if cursor != self.batches[len(self.acked)]["cursor"]:
             raise bleproto.BackendError(409, "cursor does not match the last /api/detections response")
         self.acked.append(cursor)

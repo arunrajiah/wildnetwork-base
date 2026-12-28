@@ -100,11 +100,13 @@ When the Base has no 4G or Wi-Fi, a phone carries the data out:
 3. The phone calls `POST /api/ack` with that `cursor` and the setup code. The Base moves its queue past the batch.
 4. Repeat until `events` is empty.
 
+**Several phones (from 0.5.1).** A phone that sends its own id (`phone`, BirdEcho 0.27 and later) gets its own place in the queue, so every phone that collects gets every detection, not only those no other phone has taken yet. A phone collecting for the first time starts 7 days back. Its acknowledgement also moves the shared queue (the Base's own uploader and older BirdEcho), never backwards. Positions of phones not seen for a year are dropped (`/var/lib/wnbase/pickup-phones.json`, at most 50 phones). Wildlife Network keeps each detection once, whichever phone brings it.
+
 If a step fails, nothing is lost: the same batch is offered again. Wildlife Network deduplicates by `eventId`, so sending a batch twice is harmless. If the Base's own uploader has already moved past the batch, the ack is accepted but the queue is not moved backwards.
 
 ### Over Bluetooth
 
-A phone standing next to the Base (BirdEcho 0.21 or later) can do the same pickup over Bluetooth, without leaving its own Wi-Fi. The Base advertises as `WLNW-XXXX`, the same 4 characters as its hotspot and label. Bluetooth is only a second way in: `wn-ble.service` (`base/wnble.py`) passes each request to the Base's own `GET /api/detections` and `POST /api/ack`, so Wi-Fi and Bluetooth share one queue and a batch is never counted as collected twice. Detections and status only, never recordings.
+A phone standing next to the Base (BirdEcho 0.21 or later) can do the same pickup over Bluetooth, without leaving its own Wi-Fi. The Base advertises as `WLNW-XXXX`, the same 4 characters as its hotspot and label. Bluetooth is only a second way in: `wn-ble.service` (`base/wnble.py`) passes each request to the Base's own `GET /api/detections` and `POST /api/ack`, so Wi-Fi and Bluetooth share the same queue (per phone, when the phone sends its id) and a batch is never counted as collected twice. Detections and status only, never recordings.
 
 - **Sign-in:** the phone proves it knows the setup code (the one on the label and in `wildnetwork-setup.txt`) without sending it, and the Base proves it too. Phones that have not signed in get nothing except the advertised name. After 10 wrong codes in 10 minutes, sign-in is refused for 10 minutes for every phone; Wi-Fi pickup still works.
 - **Recorded sign-ins (from 0.5.0):** the proof is keyed with scrypt of the setup code (about 16 MB and a fraction of a second per try), salted with the Base's hardware id, so someone who records a sign-in over the air cannot quickly try every possible code. BirdEcho before 0.25 signs in the older way, which is weaker against a recording; the Base still accepts it while `[ble] legacy_auth = yes` (the default). Set `legacy_auth = no` once every phone that collects from this Base has the new BirdEcho.
@@ -339,7 +341,7 @@ Device health in the WDX `device-status` format from wdx-agent, plus `lastUpload
 
 `queue.pending` counts one batch at most, so 500 means 500 or more.
 
-#### GET /api/detections?limit=N
+#### GET /api/detections?limit=N&phone=ID
 
 On the hotspot, or with the setup code or token. Up to N (default and maximum 500) WDX events not yet uploaded, and the cursor to acknowledge them with:
 
@@ -347,7 +349,7 @@ On the hotspot, or with the setup code or token. Up to N (default and maximum 50
 {"cursor": {"d": 4}, "events": [{"wdx": "0.1", "eventId": "birdnet-go:station1:d4", "...": "..."}]}
 ```
 
-`cursor` is null and `events` empty when nothing is waiting. The cursor can also cover skipped rows (low confidence, noise), so a batch can have a cursor and no events: acknowledge it anyway.
+`phone` (optional, 8 to 64 letters, digits, `-` or `_`) picks that phone's own place in the queue (see [Data pickup](#data-pickup-base-without-a-connection)); without it the shared queue is used. `cursor` is null and `events` empty when nothing is waiting. The cursor can also cover skipped rows (low confidence, noise), so a batch can have a cursor and no events: acknowledge it anyway.
 
 #### POST /api/birdnet-go-password
 
@@ -355,7 +357,7 @@ Setup code or token. Returns the password of BirdNET-Go's settings page made by 
 
 #### POST /api/ack
 
-Setup code or token. Body `{"cursor": <cursor from the last /api/detections response>}`. Response `{"ok": true, "advanced": true}`. Any other cursor is refused with `409`.
+Setup code or token. Body `{"cursor": <cursor from the last /api/detections response>, "phone": "ID"}` (`phone` as in that request, or left out). Response `{"ok": true, "advanced": true}`. Any other cursor is refused with `409`.
 
 #### GET /api/recent?hours=24
 
